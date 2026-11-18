@@ -44,6 +44,7 @@ object HomeAssistantDiscovery {
             payload.remove("value_template")
             payload["name"] = "Localização GPS multimídia"
             payload["json_attributes_topic"] = "$dataRoot/$vin/$key"
+            payload["json_attributes_template"] = "{{ value_json.raw_value }}"
             payload["source_type"] = "gps"
             return Message("$discoveryRoot/device_tracker/$vin/$objectId/config", Gson().toJson(payload))
         }

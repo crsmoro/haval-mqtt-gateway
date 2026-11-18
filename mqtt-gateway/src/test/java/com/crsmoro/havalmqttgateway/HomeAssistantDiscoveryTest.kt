@@ -25,6 +25,8 @@ class HomeAssistantDiscoveryTest {
         assertTrue(message.topic.startsWith("homeassistant/device_tracker/"))
         assertEquals("gps", payload.get("source_type").asString)
         assertEquals("gwm/haval/VIN123/haval.gps.location", payload.get("json_attributes_topic").asString)
+        assertEquals("{{ value_json.raw_value }}", payload.get("json_attributes_template").asString)
+        assertNull(payload.get("state_topic"))
         assertNull(payload.get("value_template"))
         assertNull(payload.get("unit_of_measurement"))
     }
