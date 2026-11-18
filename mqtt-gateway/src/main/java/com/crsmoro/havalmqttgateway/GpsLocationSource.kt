@@ -27,12 +27,15 @@ internal class GpsLocationSource(
             override fun onLocationChanged(location: Location) {
                 if (!location.latitude.isFinite() || !location.longitude.isFinite() ||
                     location.latitude !in -90.0..90.0 || location.longitude !in -180.0..180.0) return
-                val payload = Gson().toJson(linkedMapOf(
+                val attributes = linkedMapOf<String, Any>(
+                    "tracking_type" to "position",
                     "latitude" to location.latitude,
-                    "longitude" to location.longitude,
-                    "accuracy_m" to if (location.hasAccuracy()) location.accuracy else null,
-                    "observed_at" to location.time
-                ))
+                    "longitude" to location.longitude
+                )
+                if (location.hasAccuracy() && location.accuracy.isFinite() && location.accuracy >= 0f) {
+                    attributes["gps_accuracy"] = location.accuracy
+                }
+                val payload = Gson().toJson(attributes)
                 onLocation(payload, location.time)
             }
             @Deprecated("Deprecated by Android")

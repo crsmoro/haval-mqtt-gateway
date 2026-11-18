@@ -39,6 +39,14 @@ object HomeAssistantDiscovery {
             "value_template" to "{{ value_json.raw_value }}",
             "device" to mapOf("identifiers" to listOf(node), "name" to "Haval $vin")
         )
+        if (key == "haval.gps.location") {
+            payload.remove("state_topic")
+            payload.remove("value_template")
+            payload["name"] = "Localização GPS multimídia"
+            payload["json_attributes_topic"] = "$dataRoot/$vin/$key"
+            payload["source_type"] = "gps"
+            return Message("$discoveryRoot/device_tracker/$vin/$objectId/config", Gson().toJson(payload))
+        }
         HomeAssistantEntityMetadata.icon(key)?.let { payload["icon"] = it }
         // Units follow the producer's explicit display/calculation contracts. No
         // state_class is assumed, including for the potentially resettable odometer.
