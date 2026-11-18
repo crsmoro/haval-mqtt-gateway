@@ -123,6 +123,8 @@ class GatewayService : Service(), MqttPublisher.Listener {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val sequence = AtomicLong(System.currentTimeMillis() * 1_000_000L)
     private val publisherGeneration = PublisherGeneration()
+    private val publisherOwner = Any()
+    private val serviceLifecycleGeneration = AtomicLong()
     private val vehicleState = IndependentVehicleState()
     private val queueLock = Any()
     private val pendingByKey = LinkedHashMap<String, TelemetryEnvelope>()
@@ -138,6 +140,8 @@ class GatewayService : Service(), MqttPublisher.Listener {
     @Volatile private var reconfiguring = false
     @Volatile private var stopped = false
     private var vehicleSource: VehicleSourceAndroid? = null
+    private var gpsSource: GpsLocationSource? = null
+    private var lastGpsEnvelope: TelemetryEnvelope? = null
     private var lastValidVin: String? = null
     private var sourceGeneration = 0L
     @Volatile private var connected = false
@@ -156,16 +160,19 @@ class GatewayService : Service(), MqttPublisher.Listener {
             return START_NOT_STICKY
         }
 
+        serviceLifecycleGeneration.incrementAndGet()
         stopped = false
+        reconfiguring = false
 
         val config = configStore.load()
         if (!config.enabled) {
-            stopSelf(startId)
+            stopGateway()
             return START_NOT_STICKY
         }
 
         startForeground(NOTIFICATION_ID, buildNotification("Iniciando conexão"))
         startVehicleSource()
+        startGpsSource()
         if (PublisherRestartPolicy.shouldRestart(intent?.action, publisherExists = publisher != null)) {
             reconfigurePublisher(config)
         } else {
@@ -243,9 +250,11 @@ class GatewayService : Service(), MqttPublisher.Listener {
     }
 
     private fun connect(config: GatewayConfig) {
-        if (!PublisherRestartPolicy.shouldCreate(publisherExists = publisher != null, reconfiguring = reconfiguring)) return
-        if (!config.brokerUri.startsWith("ssl://") && !config.brokerUri.startsWith("tcp://")) {
-            updateStatus("URI inválida; use ssl:// ou tcp://")
+        if (stopped || !config.enabled ||
+            !PublisherRestartPolicy.shouldCreate(publisherExists = publisher != null, reconfiguring = reconfiguring)
+        ) return
+        if (!MqttTransportPolicy.validBrokerUri(config.brokerUri)) {
+            updateStatus("URI inválida; use wss://, ssl:// ou tcp://")
             return
         }
         val storedPassword = configStore.password()
@@ -255,67 +264,93 @@ class GatewayService : Service(), MqttPublisher.Listener {
                 storedPassword != null
             )
         ) {
-            updateStatus("Credenciais MQTT exigem TLS; use ssl:// para proteger o tráfego")
+            updateStatus("Credenciais MQTT exigem TLS; use wss:// ou ssl://")
             return
         }
         val credentials = MqttCredentials.from(config.username, storedPassword)
-        try {
-            val generation = publisherGeneration.next()
-            val newPublisher = MqttPublisher(
-                this,
-                config,
-                credentials,
-                object : MqttPublisher.Listener {
-                    override fun onHomeAssistantBirth() {
-                        mainHandler.post {
-                            if (!stopped && connected && publisherGeneration.isCurrent(generation) && configStore.load().publishHomeAssistant) {
-                                discoveryEpoch++
-                                discoveryInFlight = false
-                                discoveryTracker.reset()
-                                replaySnapshot()
-                                pumpQueue()
-                            }
+        val lifecycle = serviceLifecycleGeneration.get()
+        val newPublisher = try {
+            MqttPublisherProcessLease.lease.acquire(
+                owner = publisherOwner,
+                create = { createPublisher(config, credentials, publisherGeneration.next()) },
+                onAvailable = {
+                    mainHandler.post {
+                        if (serviceLifecycleGeneration.get() == lifecycle && !stopped) {
+                            val latest = configStore.load()
+                            if (latest.enabled) connect(latest)
                         }
                     }
-
-                    override fun onConnected(reconnecting: Boolean) {
-                        mainHandler.post {
-                            if (!stopped && publisherGeneration.isCurrent(generation)) {
-                                this@GatewayService.onConnected(reconnecting)
-                            }
-                        }
-                    }
-
-                    override fun onDisconnected(reason: String) {
-                        mainHandler.post {
-                            if (!stopped && publisherGeneration.isCurrent(generation)) {
-                                this@GatewayService.onDisconnected(reason)
-                            }
-                        }
-                    }
-
-                    override fun onPublishComplete(
-                        envelope: TelemetryEnvelope,
-                        success: Boolean,
-                        reason: String?
-                    ) {
-                        mainHandler.post {
-                            if (!stopped && publisherGeneration.isCurrent(generation)) {
-                                this@GatewayService.onPublishComplete(envelope, success, reason)
-                            }
-                        }
-                    }
-                },
-                discoveryAllowed = { configStore.load().publishHomeAssistant }
+                }
             )
-            publisher = newPublisher
-            updateStatus("Conectando ao broker")
-            newPublisher.connect()
         } catch (t: Throwable) {
             updateStatus("Falha ao iniciar MQTT")
             scheduleRetry()
+            return
         }
+        if (newPublisher == null) {
+            // A previous service may have reported an uncertain close and then been
+            // destroyed. Keep waiting, retry that close, and never create a second Paho client.
+            MqttPublisherProcessLease.lease.retryClose(publisherOwner)
+            updateStatus("Aguardando encerramento do cliente MQTT anterior")
+            scheduleRetry()
+            return
+        }
+        publisher = newPublisher
+        updateStatus("Conectando ao broker")
+        newPublisher.connect()
     }
+
+    private fun createPublisher(
+        config: GatewayConfig,
+        credentials: MqttCredentials,
+        generation: Int
+    ): MqttPublisher = MqttPublisher(
+        this,
+        config,
+        credentials,
+        object : MqttPublisher.Listener {
+            override fun onHomeAssistantBirth() {
+                mainHandler.post {
+                    if (!stopped && connected && publisherGeneration.isCurrent(generation) && configStore.load().publishHomeAssistant) {
+                        discoveryEpoch++
+                        discoveryInFlight = false
+                        discoveryTracker.reset()
+                        replaySnapshot()
+                        pumpQueue()
+                    }
+                }
+            }
+
+            override fun onConnected(reconnecting: Boolean) {
+                mainHandler.post {
+                    if (!stopped && publisherGeneration.isCurrent(generation)) {
+                        this@GatewayService.onConnected(reconnecting)
+                    }
+                }
+            }
+
+            override fun onDisconnected(reason: String) {
+                mainHandler.post {
+                    if (!stopped && publisherGeneration.isCurrent(generation)) {
+                        this@GatewayService.onDisconnected(reason)
+                    }
+                }
+            }
+
+            override fun onPublishComplete(
+                envelope: TelemetryEnvelope,
+                success: Boolean,
+                reason: String?
+            ) {
+                mainHandler.post {
+                    if (!stopped && publisherGeneration.isCurrent(generation)) {
+                        this@GatewayService.onPublishComplete(envelope, success, reason)
+                    }
+                }
+            }
+        },
+        discoveryAllowed = { configStore.load().publishHomeAssistant }
+    )
 
     private fun reconfigurePublisher(config: GatewayConfig) {
         if (reconfiguring) return
@@ -323,6 +358,7 @@ class GatewayService : Service(), MqttPublisher.Listener {
             connect(config)
             return
         }
+        val lifecycle = serviceLifecycleGeneration.get()
         reconfiguring = true
         publisherGeneration.invalidate()
         publisher = null
@@ -334,10 +370,19 @@ class GatewayService : Service(), MqttPublisher.Listener {
         mainHandler.removeCallbacks(homeAssistantReplayRunnable)
         synchronized(queueLock) { publishInFlight = null }
         updateStatus("Aplicando novas configurações MQTT")
-        oldPublisher.disconnect {
+        MqttPublisherProcessLease.lease.release(publisherOwner) { closed ->
             mainHandler.post {
+                if (serviceLifecycleGeneration.get() != lifecycle || stopped) return@post
                 reconfiguring = false
-                if (!stopped && configStore.load().enabled) connect(configStore.load())
+                if (!closed) {
+                    // Retain the old publisher reference so an explicit retry can close it again.
+                    publisher = oldPublisher
+                    updateStatus("Falha ao encerrar MQTT; tente aplicar novamente")
+                } else {
+                    if (publisher === oldPublisher) publisher = null
+                    val latest = configStore.load()
+                    if (latest.enabled) connect(latest)
+                }
             }
         }
     }
@@ -420,13 +465,36 @@ class GatewayService : Service(), MqttPublisher.Listener {
         }
     }
 
+    private fun startGpsSource() {
+        if (gpsSource != null) return
+        val source = GpsLocationSource(applicationContext) { raw, locationTime ->
+            mainHandler.post {
+                if (stopped) return@post
+                val config = configStore.load()
+                val prefix = MqttTopicBuilder.normalizePrefix(config.topicPrefix) ?: return@post
+                val envelope = TelemetryEnvelope(prefix, "haval.gps.location", raw,
+                    Instant.ofEpochMilli(locationTime), sequence.incrementAndGet(), 0,
+                    source = "android_gps", sourceTrust = "android_location_manager")
+                lastGpsEnvelope = envelope
+                enqueue(envelope)
+                pumpQueue()
+            }
+        }
+        if (source.start()) gpsSource = source else source.close()
+    }
+
     /** Republish last observations, not a fresh or atomic OEM read. */
     private fun replaySnapshot() {
-        val count = vehicleState.snapshot().size
-        if (count == 0) return
-        val first = sequence.getAndAdd(count.toLong()) + 1
+        val snapshot = vehicleState.snapshot()
+        val gps = lastGpsEnvelope
+        if (snapshot.isEmpty() && gps == null) return
         val prefix = configStore.load().topicPrefix
-        vehicleState.replay(MqttTopicBuilder.normalizePrefix(prefix) ?: prefix, first).forEach(::enqueue)
+        val normalized = MqttTopicBuilder.normalizePrefix(prefix) ?: prefix
+        if (snapshot.isNotEmpty()) {
+            val first = sequence.getAndAdd(snapshot.size.toLong()) + 1
+            vehicleState.replay(normalized, first).forEach(::enqueue)
+        }
+        gps?.let { enqueue(it.copy(topicPrefix = normalized, sequence = sequence.incrementAndGet(), cached = true)) }
     }
 
     private fun closeVehicleSource() {
@@ -437,6 +505,9 @@ class GatewayService : Service(), MqttPublisher.Listener {
         vehicleState.clear()
         lastValidVin = null
         source?.close()
+        gpsSource?.close()
+        gpsSource = null
+        lastGpsEnvelope = null
     }
 
     private fun discardInvalidDerived() {
@@ -483,7 +554,7 @@ class GatewayService : Service(), MqttPublisher.Listener {
         if (config.publishHomeAssistant) {
             val vin = vehicleState.snapshot()["car.basic.vin_code"] ?: return
             val root = MqttTopicBuilder.normalizePrefix(config.topicPrefix) ?: return
-            val message = HomeAssistantDiscovery.build(vin, next.key, "$root/haval")
+            val message = HomeAssistantDiscovery.buildForPublication(vin, next.key, "$root/haval")
             if (message != null && discoveryTracker.shouldAttempt(message.topic, message.payload, android.os.SystemClock.elapsedRealtime())) {
                 val activePublisher = publisher ?: return
                 val epoch = discoveryEpoch
@@ -603,14 +674,15 @@ class GatewayService : Service(), MqttPublisher.Listener {
 
     private fun stopGateway() {
         stopped = true
+        serviceLifecycleGeneration.incrementAndGet()
         configStore.setEnabled(false)
         publisherGeneration.invalidate()
+        MqttPublisherProcessLease.lease.cancelWait(publisherOwner)
         mainHandler.removeCallbacks(retryRunnable)
         mainHandler.removeCallbacks(homeAssistantReplayRunnable)
         closeVehicleSource()
-        val oldPublisher = publisher
         publisher = null
-        oldPublisher?.disconnect()
+        MqttPublisherProcessLease.lease.release(publisherOwner)
         connected = false
         synchronized(queueLock) {
             pendingByKey.clear()
@@ -624,13 +696,14 @@ class GatewayService : Service(), MqttPublisher.Listener {
 
     override fun onDestroy() {
         stopped = true
+        serviceLifecycleGeneration.incrementAndGet()
         publisherGeneration.invalidate()
+        MqttPublisherProcessLease.lease.cancelWait(publisherOwner)
         mainHandler.removeCallbacks(retryRunnable)
         mainHandler.removeCallbacks(homeAssistantReplayRunnable)
         closeVehicleSource()
-        val oldPublisher = publisher
         publisher = null
-        oldPublisher?.disconnect()
+        MqttPublisherProcessLease.lease.release(publisherOwner)
         super.onDestroy()
     }
 

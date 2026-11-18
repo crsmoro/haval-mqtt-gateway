@@ -1,5 +1,6 @@
 package com.crsmoro.havalmqttgateway
 
+import android.Manifest
 import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -28,6 +29,7 @@ class MainActivity : Activity() {
     private lateinit var topicPrefix: EditText
     private lateinit var autoStart: CheckBox
     private lateinit var publishHomeAssistant: CheckBox
+
     private lateinit var clearPassword: CheckBox
     private lateinit var statusView: TextView
     private var statusReceiverRegistered = false
@@ -66,7 +68,8 @@ class MainActivity : Activity() {
             setPadding(0, dp(8), 0, dp(12))
         })
 
-        brokerUri = addField(content, "Broker URI (ssl://host:8883 ou tcp://host:1883)", config.brokerUri)
+        brokerUri = addField(content, "Broker URI (wss://host:8883/mqtt, ssl://host:8883 ou tcp://host:1883)", config.brokerUri)
+
         username = addField(content, "Usuário MQTT (opcional)", config.username)
         password = addField(content, "Senha MQTT (armazenada no Android Keystore)", "").apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
@@ -98,7 +101,7 @@ class MainActivity : Activity() {
         }
         content.addView(publishHomeAssistant)
         content.addView(TextView(this).apply {
-            text = "Privacidade: a telemetria pode incluir VIN e dados de ocupantes. Use TLS e restrinja o acesso ao broker. O prefixo também aparece no campo vehicle_id. Não use estes dados para decisões de segurança veicular."
+            text = "Privacidade: telemetria inclui VIN, dados de ocupantes e, se você autorizar GPS, localização precisa do veículo. Use TLS e restrinja o acesso ao broker. A localização é publicada em ${config.topicPrefix}/haval/<VIN>/haval.gps.location. Não use estes dados para decisões de segurança veicular."
             textSize = 12f
             setPadding(0, dp(8), 0, dp(6))
         })
@@ -121,6 +124,12 @@ class MainActivity : Activity() {
         content.addView(Button(this).apply {
             text = "Autorizar acesso veicular via Shizuku"
             setOnClickListener { requestVehiclePermission() }
+        })
+        content.addView(Button(this).apply {
+            text = "Autorizar localização GPS para MQTT"
+            setOnClickListener {
+                requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION), GPS_PERMISSION_REQUEST_CODE)
+            }
         })
         content.addView(Button(this).apply {
             text = "Salvar e iniciar gateway"
@@ -174,12 +183,8 @@ class MainActivity : Activity() {
 
     private fun saveAndStart() {
         val uri = brokerUri.text.toString().trim()
-        val parsed = runCatching { URI(uri) }.getOrNull()
-        if (
-            parsed == null || parsed.scheme !in setOf("ssl", "tcp") || parsed.host.isNullOrBlank() ||
-            parsed.userInfo != null || !parsed.path.isNullOrEmpty() || parsed.query != null || parsed.fragment != null
-        ) {
-            showError("URI inválida. Informe ssl://host:8883 ou tcp://host:1883, sem usuário/senha na URI.")
+        if (!MqttTransportPolicy.validBrokerUri(uri)) {
+            showError("URI inválida. Use wss://host:8883/mqtt, ssl://host:8883 ou tcp://host:1883, sem credenciais na URI.")
             return
         }
         val next = GatewayConfig(
@@ -198,7 +203,7 @@ class MainActivity : Activity() {
         val hasConfiguredPassword = !clearPassword.isChecked &&
             (passwordValue.isNotEmpty() || store.password() != null)
         if (MqttTransportPolicy.credentialsRequireTls(uri, next.username, hasConfiguredPassword)) {
-            showError("Credenciais MQTT exigem TLS. Use ssl:// ou remova usuário e senha antes de usar tcp://.")
+            showError("Credenciais MQTT exigem TLS. Use wss:// ou ssl://, ou remova as credenciais para usar tcp://.")
             return
         }
         val secretUpdate = when {
@@ -254,5 +259,6 @@ class MainActivity : Activity() {
 
     companion object {
         private const val SHIZUKU_REQUEST_CODE = 1201
+        private const val GPS_PERMISSION_REQUEST_CODE = 1202
     }
 }

@@ -6,7 +6,7 @@ Aplicativo Android independente para a central do Haval. Lê propriedades veicul
 
 - Android 9 / API 28 or newer (built with compile SDK 36).
 - Shizuku em execução na central e autorizado especificamente para o Haval MQTT Gateway. A disponibilidade do serviço OEM e das propriedades depende da central e do firmware.
-- An MQTT broker reachable from the head unit. Configure TLS with `ssl://host:8883`. Anonymous `tcp://` is allowed only on a trusted local network and is shown as insecure; the gateway rejects TCP when a username or password is configured.
+- An MQTT broker reachable from the head unit. Configure direct WSS with `wss://host:8883/mqtt` or TLS MQTT with `ssl://host:8883`. Anonymous `tcp://` is allowed only on a trusted local network and is shown as insecure; the gateway rejects TCP when a username or password is configured.
 
 ## Setup
 
@@ -16,6 +16,14 @@ Aplicativo Android independente para a central do Haval. Lê propriedades veicul
 4. Se desejado, marque **Publicar no Home Assistant** para criar automaticamente um dispositivo MQTT e sensores para os valores observados. Ative a inicialização automática apenas se desejado e selecione **Salvar e iniciar gateway**.
 5. Confira o estado na tela ou notificação. O serviço veicular OEM deve estar disponível para o Shizuku.
 
+### Conexão direta e migração
+
+Para o broker informado, configure `wss://mosquitto.morohome.eu.org:8883/mqtt`: a conexão é direta, com subprotocolo WebSocket `mqtt`, validação da cadeia TLS e do nome do servidor. Não é necessário túnel. As opções existentes `ssl://` e `tcp://` continuam disponíveis.
+
+Se a antiga opção de túnel estava ativada, o gateway não inicia automaticamente após a atualização: revise a URI e salve para iniciar. A URI, usuário, senha, prefixo e demais preferências são preservados; a antiga flag de túnel é removida ao salvar.
+
+Na reconfiguração, a propriedade do cliente antigo é mantida até o Paho confirmar o encerramento antes de criar outro com o mesmo ID/persistência. Se a tentativa estiver aguardando o broker/CONNACK, a nova configuração pode esperar pela falha ou pela conclusão da tentativa; se o Paho não confirmar o encerramento, o gateway permanece bloqueado e não cria uma segunda instância até o processo encerrar.
+
 O prefixo padrão é `gwm`. O gateway aguarda um VIN válido e publica em `<prefixo>/haval/<VIN>/<chave>`. O prefixo antigo padrão `haval/telemetry` é migrado para `gwm`; outros prefixos existentes são preservados. A alteração dos tópicos exige atualizar consumidores antigos.
 
 Example topics:
@@ -23,13 +31,24 @@ Example topics:
 ```text
 gwm/haval/<VIN>/car.basic.vehicle_speed
 my-prefix/haval/<VIN>/car.basic.vehicle_speed
+my-prefix/haval/<VIN>/haval.gps.location
 ```
 
-Payloads are JSON with `schema_version`, `vehicle_id` (the complete prefix including VIN), UTC observation timestamp, sequence, `app_api_version: 0`, key, raw string value, `source: "vehicle_oem_binder"` and `source_trust: "shizuku_oem_binder"`. Derived signals use `vehicle_derived` and `derived_from_shizuku_oem_binder`. MQTT client IDs derive from the prefix and a random, locally persisted installation ID; updating changes the broker session ID. Telemetry uses QoS 1 and is not retained. The app does not subscribe to MQTT command topics.
+A localização vem do provedor GPS do Android/central, mediante permissão de localização concedida pelo usuário; é publicada como JSON com latitude, longitude, precisão em metros (se disponível) e horário observado, sob `haval.gps.location`. Atualiza no máximo a cada 10 s ou 10 m conforme o provedor, junto com a telemetria MQTT. A publicação depende de VIN válido e não contém endereço/geocodificação.
+
+Os payloads de telemetria são JSON com `schema_version`, `vehicle_id` (prefixo completo incluindo VIN), horário UTC da observação, sequência, `app_api_version: 0`, chave, valor bruto em texto, `source` e `source_trust`. Telemetria usa QoS 1 e não é retida. O app não assina tópicos de comando MQTT.
 
 Com a opção do Home Assistant, mensagens de configuração MQTT Discovery são publicadas sob `homeassistant/` com QoS 1 e retenção, usando os tópicos de telemetria como estados. O gateway assina apenas `homeassistant/status` para reagir ao reinício do HA; não assina tópicos de comando. O Home Assistant precisa estar conectado ao mesmo broker, com MQTT Discovery habilitado. Desmarcar a opção interrompe novas publicações de Discovery, mas mantém as configurações retidas e entidades existentes; uma publicação já entregue ao cliente MQTT não pode ser cancelada. Os nomes e ícones são apresentados em português; algumas classes, unidades e estados são inferidos das chaves e podem variar conforme o firmware. Valores de significado desconhecido permanecem sensores genéricos; `haval.power.ice` é inferido, não uma leitura de ignição. Como os estados não são retidos, o gateway republica observações em cache após o Discovery e a cada 60 segundos enquanto a fonte estiver conectada. Essas mensagens têm `cached: true` e mantêm o horário original; não garantem leitura nova.
 
-Na atualização de sensores de climatização para `binary_sensor`, o gateway remove o Discovery antigo e anuncia o novo. O ID da entidade muda de `sensor.*` para `binary_sensor.*`; automações, histórico e personalizações da entidade anterior podem precisar de ajuste. O gateway tenta novamente a migração quando recebe o estado `online` em `homeassistant/status`; um PUBACK não comprova, por si só, que o Home Assistant processou a alteração.
+As novas configurações usam `homeassistant/<domínio>/<VIN-literal>/key_<chave-em-hex>/config`. Os `unique_id`, identificadores de dispositivo e tópicos de estado não mudam. O app não apaga nem reescreve os tópicos antigos `vin_<VIN-em-hex>` e não executa conversão automática `sensor` → `binary_sensor`. Ao habilitar Discovery antes da migração externa, porém, o novo tópico pode coexistir com o antigo e disputar a mesma identidade. Mantenha o gateway e o Discovery desligados até concluir o plano supervisionado.
+
+**Migração das configurações antigas — não executada automaticamente:**
+
+1. Com gateway e outros publicadores desligados, faça backup restaurável do HA (incluindo registro de entidades/dispositivos, histórico e automações) e exporte cada tópico MQTT Discovery retido com payload exato, domínio, QoS e retenção. Proteja o backup: contém VIN e dados privados.
+2. Inventarie também tópicos literais já existentes e compare domínio, `unique_id`, identificador de dispositivo e `state_topic`. Separe qualquer caso de conflito, payload inesperado ou mudança de domínio `sensor` → `binary_sensor`; não os migre em lote. Mudança de domínio pode criar outra entidade e afetar IDs, histórico e automações, mesmo com o mesmo `unique_id`.
+3. Reproduza a versão/configuração real de HA e broker numa cópia isolada restaurada do backup; teste remoção do tópico antigo e publicação do novo, um item por vez, e confira `entity_id`, dispositivo, histórico, personalizações e automações. Os testes isolados anteriores não estabeleceram segurança com HA offline. Se houver conflito, falha de ACL, perda de identidade ou resultado ambíguo, pare e restaure a cópia antes de prosseguir.
+4. Somente após autorização explícita para alterar as retenções de produção e validação do procedimento/rollback, execute a migração supervisionada, mantendo publicadores desligados, por item e com conferência direta do broker e HA após cada etapa. Em MQTT, a remoção de um tópico retido é um PUBLISH com payload vazio e RETAIN; é destrutiva. Não a execute agora. PUBACK não comprova que a ACL permitiu a alteração nem que HA a processou; confirme por nova leitura do broker e do registro do HA. Não assuma que operações durante HA offline serão processadas.
+5. Somente após validar todas as entidades e resolver mudanças de domínio, reative Discovery e verifique que não há conflitos nem tópicos antigos reaparecendo. Se necessário, pare os publicadores e restaure o backup correspondente seguindo o procedimento validado na cópia; não improvise rollback em produção.
 
 ## Data/privacy limits
 

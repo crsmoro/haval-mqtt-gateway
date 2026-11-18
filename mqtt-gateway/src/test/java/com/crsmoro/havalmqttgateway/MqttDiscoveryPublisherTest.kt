@@ -100,68 +100,38 @@ class MqttDiscoveryPublisherTest {
         }
     }
 
-    @Test fun binaryDiscoveryReannouncesLegacyThenDeletesItBeforeBinaryConfig() {
+    @Test fun encodedBinaryDiscoveryPublishesOnlyRequestedConfig() {
         val topic = "homeassistant/binary_sensor/vin_74657374/key_74657374/config"
-        val legacyTopic = topic.replace("/binary_sensor/", "/sensor/")
-        val payload = """{"name":"car.lock","unique_id":"vin_74657374_key_74657374","state_topic":"gwm/haval/VIN123/car.lock","value_template":"{{ value_json.raw_value }}","device":{"identifiers":["vin_74657374"],"name":"Haval VIN123"},"payload_on":"1","payload_off":"0"}"""
+        val payload = """{"unique_id":"id","state_topic":"root/VIN123/car.lock","value_template":"{{ value_json.raw_value }}","device":{"identifiers":["vin"]}}"""
         ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
-            server.soTimeout = 10_000
             val executor = Executors.newSingleThreadExecutor()
-            val first = java.util.concurrent.LinkedBlockingQueue<WirePublish>()
-            val release = CountDownLatch(1)
-            val completed = CountDownLatch(1)
-            val packets = executor.submit<List<WirePublish>> {
+            val packet = executor.submit<WirePublish> {
                 server.accept().use { socket ->
                     socket.soTimeout = 10_000
-                    val input = DataInputStream(socket.getInputStream())
-                    val output = socket.getOutputStream()
-                    check(readPacket(input).first == 0x10)
-                    output.write(byteArrayOf(0x20, 2, 0, 0)); output.flush()
-                    val sent = (0..2).map { index ->
-                        val (header, body) = readPacket(input)
-                        check(header shr 4 == 3)
-                        val len = ((body[0].toInt() and 255) shl 8) or (body[1].toInt() and 255)
-                        val offset = 2 + len
-                        val packet = WirePublish(String(body, 2, len, Charsets.UTF_8),
-                            String(body, offset + 2, body.size - offset - 2, Charsets.UTF_8),
-                            (header shr 1) and 3, header and 1 != 0)
-                        if (index == 0) { first.put(packet); check(release.await(10, TimeUnit.SECONDS)) }
-                        output.write(byteArrayOf(0x40, 2, body[offset], body[offset + 1])); output.flush()
-                        packet
+                    val input = DataInputStream(socket.getInputStream()); val out = socket.getOutputStream()
+                    check(readPacket(input).first == 0x10); out.write(byteArrayOf(0x20, 2, 0, 0)); out.flush()
+                    val (header, body) = readPacket(input)
+                    val len = ((body[0].toInt() and 255) shl 8) or (body[1].toInt() and 255)
+                    val offset = 2 + len
+                    val result = WirePublish(String(body, 2, len, Charsets.UTF_8), String(body, offset + 2, body.size - offset - 2, Charsets.UTF_8), (header shr 1) and 3, header and 1 != 0)
+                    out.write(byteArrayOf(0x40, 2, body[offset], body[offset + 1])); out.flush()
+                    while (true) {
+                        val next = try { readPacket(input).first } catch (_: java.io.EOFException) { break }
+                        check(next shr 4 != 3) { "Unexpected extra PUBLISH" }
+                        if (next shr 4 == 14) break
                     }
-                    check(completed.await(10, TimeUnit.SECONDS))
-                    sent
+                    result
                 }
             }
-            val connected = CountDownLatch(1)
-            val result = AtomicReference<Boolean>()
+            val connected = CountDownLatch(1); val completed = CountDownLatch(1); val result = AtomicReference<Boolean>()
             val publisher = publisher(server.localPort, connected)
             try {
-                publisher.connect()
-                assertTrue(connected.await(10, TimeUnit.SECONDS))
+                publisher.connect(); assertTrue(connected.await(10, TimeUnit.SECONDS))
                 publisher.publishDiscovery(HomeAssistantDiscovery.Message(topic, payload)) { result.set(it); completed.countDown() }
-                val initial = first.poll(10, TimeUnit.SECONDS) ?: error("first publish missing")
-                assertEquals(legacyTopic, initial.topic)
-                assertEquals(1, initial.qos)
-                assertFalse(initial.retained)
-                val json = JsonParser.parseString(initial.payload).asJsonObject
-                assertEquals("vin_74657374_key_74657374", json.get("unique_id").asString)
-                assertEquals("gwm/haval/VIN123/car.lock", json.get("state_topic").asString)
-                assertEquals("{{ value_json.raw_value }}", json.get("value_template").asString)
-                assertEquals(JsonParser.parseString(payload).asJsonObject.get("device"), json.get("device"))
-                assertFalse(json.has("payload_on")); assertFalse(json.has("payload_off"))
-                assertFalse(completed.await(300, TimeUnit.MILLISECONDS))
-                release.countDown()
-                val sent = packets.get(10, TimeUnit.SECONDS)
-                assertEquals(WirePublish(legacyTopic, "", 1, true), sent[1])
-                assertEquals(WirePublish(topic, payload, 1, true), sent[2])
-                assertTrue(completed.await(10, TimeUnit.SECONDS))
-                assertEquals(true, result.get())
-            } finally {
-                release.countDown()
+                assertTrue(completed.await(10, TimeUnit.SECONDS)); assertEquals(true, result.get())
                 stop(publisher)
-                executor.shutdownNow()
-            }
+                assertEquals(WirePublish(topic, payload, 1, true), packet.get(10, TimeUnit.SECONDS))
+            } finally { stop(publisher); executor.shutdownNow() }
         }
     }
 
@@ -201,6 +171,44 @@ class MqttDiscoveryPublisherTest {
         }
     }
 
+    @Test fun literalVinBinaryDiscoveryDoesNotDeleteAnySensorTopic() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            val executor = Executors.newSingleThreadExecutor()
+            val first = java.util.concurrent.LinkedBlockingQueue<WirePublish>()
+            val packet = executor.submit<WirePublish> {
+                server.accept().use { socket ->
+                    socket.soTimeout = 10_000
+                    val input = DataInputStream(socket.getInputStream()); val out = socket.getOutputStream()
+                    check(readPacket(input).first == 0x10); out.write(byteArrayOf(0x20, 2, 0, 0)); out.flush()
+                    val (header, body) = readPacket(input)
+                    val len = ((body[0].toInt() and 255) shl 8) or (body[1].toInt() and 255)
+                    val offset = 2 + len
+                    val result = WirePublish(String(body, 2, len, Charsets.UTF_8), String(body, offset + 2, body.size - offset - 2, Charsets.UTF_8), (header shr 1) and 3, header and 1 != 0)
+                    first.put(result)
+                    out.write(byteArrayOf(0x40, 2, body[offset], body[offset + 1])); out.flush()
+                    while (true) {
+                        val next = try { readPacket(input).first } catch (_: java.io.EOFException) { break }
+                        check(next shr 4 != 3) { "Unexpected extra PUBLISH after literal-VIN config" }
+                        if (next shr 4 == 14) break
+                    }
+                    result
+                }
+            }
+            val connected = CountDownLatch(1); val completed = CountDownLatch(1); val outcome = AtomicReference<Boolean>()
+            val publisher = publisher(server.localPort, connected)
+            val message = HomeAssistantDiscovery.build("VIN123", "car.hvac.ac_enable")!!
+            assertTrue(message.topic.contains("/binary_sensor/"))
+            try {
+                publisher.connect(); assertTrue(connected.await(10, TimeUnit.SECONDS))
+                publisher.publishDiscovery(message) { outcome.set(it); completed.countDown() }
+                assertEquals(WirePublish(message.topic, message.payload, 1, true), first.poll(10, TimeUnit.SECONDS))
+                assertTrue(completed.await(10, TimeUnit.SECONDS)); assertEquals(true, outcome.get())
+                stop(publisher)
+                assertEquals(WirePublish(message.topic, message.payload, 1, true), packet.get(10, TimeUnit.SECONDS))
+            } finally { stop(publisher); executor.shutdownNow() }
+        }
+    }
+
     @Test fun alreadyBinaryIcePublishesOnlyItsConfig() {
         ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
             val executor = Executors.newSingleThreadExecutor()
@@ -231,7 +239,7 @@ class MqttDiscoveryPublisherTest {
         }
     }
 
-    @Test fun disablingAfterUnackedTombstoneDoesNotReplayItOnReconnect() {
+    @Test fun disablingAfterUnackedConfigDoesNotReplayItOnReconnect() {
         ServerSocket(0, 2, InetAddress.getByName("127.0.0.1")).use { server ->
             server.soTimeout = 10_000
             val executor = Executors.newSingleThreadExecutor(); val dropped = CountDownLatch(1)
@@ -240,13 +248,11 @@ class MqttDiscoveryPublisherTest {
                     socket.soTimeout = 10_000
                     val input = DataInputStream(socket.getInputStream()); val out = socket.getOutputStream()
                     check(readPacket(input).first == 0x10); out.write(byteArrayOf(0x20, 2, 0, 0)); out.flush()
-                    val (_, first) = readPacket(input)
+                    val (header, first) = readPacket(input)
+                    check(header shr 4 == 3 && header and 1 == 1)
                     val len = ((first[0].toInt() and 255) shl 8) or (first[1].toInt() and 255)
-                    out.write(byteArrayOf(0x40, 2, first[2 + len], first[3 + len])); out.flush()
-                    val (header, tombstone) = readPacket(input); check(header shr 4 == 3 && header and 1 == 1)
-                    val tombLen = ((tombstone[0].toInt() and 255) shl 8) or (tombstone[1].toInt() and 255)
-                    check(tombstone.size == 2 + tombLen + 2)
-                    // Disconnect before the retained tombstone is acknowledged.
+                    check(first.size > 2 + len + 2) // config, not a tombstone
+                    // Disconnect before the retained config is acknowledged.
                 }
                 dropped.countDown()
                 server.accept().use { socket ->
@@ -274,7 +280,7 @@ class MqttDiscoveryPublisherTest {
                 publisher.publishDiscovery(HomeAssistantDiscovery.Message("homeassistant/binary_sensor/node/key/config", payload)) { }
                 assertTrue(dropped.await(10, TimeUnit.SECONDS)); assertTrue(lost.await(10, TimeUnit.SECONDS))
                 allowed.set(false); publisher.connect(); assertTrue(connected.await(10, TimeUnit.SECONDS))
-                assertFalse("Paho replayed an unacknowledged tombstone after disabling discovery", replayed.get(10, TimeUnit.SECONDS))
+                assertFalse("Paho replayed an unacknowledged config after disabling discovery", replayed.get(10, TimeUnit.SECONDS))
             } finally { stop(publisher); executor.shutdownNow() }
         }
     }

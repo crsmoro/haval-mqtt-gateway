@@ -1,8 +1,7 @@
 package com.crsmoro.havalmqttgateway
 
 import android.content.Context
-import com.google.gson.JsonParser
-import com.google.gson.JsonObject
+
 import java.util.concurrent.atomic.AtomicLong
 import org.eclipse.paho.client.mqttv3.IMqttActionListener
 import org.eclipse.paho.client.mqttv3.IMqttDeliveryToken
@@ -36,6 +35,15 @@ internal class MqttPublisher @JvmOverloads constructor(
 
     private val client: MqttAsyncClient
     private val connecting = AtomicBoolean(false)
+    private val stopped = AtomicBoolean(false)
+    private val listenerLock = Object()
+    private var activeListeners = 0
+    @Volatile private var connectToken: org.eclipse.paho.client.mqttv3.IMqttToken? = null
+    @Volatile private var wssFactory: CancellableSslSocketFactory? = null
+    private val disconnectLock = Any()
+    private var disconnecting = false
+    private var disconnectConfirmed = false
+    private val disconnectCallbacks = mutableListOf<(Boolean) -> Unit>()
     private val discoveryGeneration = AtomicLong()
     private val discoveryDispatchLock = Any()
     private val subscriptionGeneration = AtomicLong()
@@ -52,6 +60,10 @@ internal class MqttPublisher @JvmOverloads constructor(
         client.setCallback(object : MqttCallbackExtended {
             override fun connectComplete(reconnect: Boolean, serverURI: String?) {
                 connecting.set(false)
+                if (stopped.get()) {
+                    disconnect()
+                    return
+                }
                 synchronized(discoveryDispatchLock) { discoveryGeneration.incrementAndGet() }
                 val subscriptionEpoch = synchronized(subscriptionLock) {
                     subscriptionRetry.getAndSet(null)?.cancel(false)
@@ -60,24 +72,28 @@ internal class MqttPublisher @JvmOverloads constructor(
                 if (config.publishHomeAssistant) {
                     subscribeToStatus(subscriptionEpoch, 0)
                 }
-                listener.onConnected(reconnect)
+                notifyListener { listener.onConnected(reconnect) }
             }
 
             override fun connectionLost(cause: Throwable?) {
                 connecting.set(false)
+                if (stopped.get()) {
+                    disconnect()
+                    return
+                }
                 synchronized(discoveryDispatchLock) { discoveryGeneration.incrementAndGet() }
                 synchronized(subscriptionLock) {
                     subscriptionGeneration.incrementAndGet()
                     subscriptionRetry.getAndSet(null)?.cancel(false)
                 }
-                listener.onDisconnected(cause?.message ?: "Conexão perdida")
+                notifyListener { listener.onDisconnected(cause?.message ?: "Conexão perdida") }
             }
 
             override fun messageArrived(topic: String?, message: MqttMessage?) {
                 if (config.publishHomeAssistant && discoveryAllowed() && topic == "homeassistant/status" &&
                     message?.payload?.toString(Charsets.UTF_8) == "online") {
                     synchronized(discoveryDispatchLock) { discoveryGeneration.incrementAndGet() }
-                    listener.onHomeAssistantBirth()
+                    notifyListener { listener.onHomeAssistantBirth() }
                 }
             }
 
@@ -106,9 +122,10 @@ internal class MqttPublisher @JvmOverloads constructor(
         } catch (_: Throwable) { retry() }
     }
 
-    fun connect() {
+    @Synchronized fun connect() {
+        if (stopped.get()) return
         if (client.isConnected) {
-            listener.onConnected(reconnecting = false)
+            notifyListener { listener.onConnected(reconnecting = false) }
             return
         }
         if (!connecting.compareAndSet(false, true)) return
@@ -119,25 +136,36 @@ internal class MqttPublisher @JvmOverloads constructor(
             isCleanSession = true
             keepAliveInterval = KEEP_ALIVE_SECONDS
             connectionTimeout = CONNECT_TIMEOUT_SECONDS
+            if (config.brokerUri.startsWith("wss://")) {
+                // Use the platform trust store and retain HTTPS endpoint identification.
+                socketFactory = CancellableSslSocketFactory(javax.net.ssl.SSLContext.getDefault().socketFactory)
+                    .also { wssFactory = it }
+                isHttpsHostnameVerificationEnabled = true
+            }
             if (credentials.username.isNotBlank()) userName = credentials.username
             if (!credentials.password.isNullOrEmpty()) {
                 password = credentials.password.toCharArray()
             }
         }
         try {
-            client.connect(options, null, object : IMqttActionListener {
-                override fun onSuccess(asyncActionToken: org.eclipse.paho.client.mqttv3.IMqttToken?) = Unit
+            connectToken = client.connect(options, null, object : IMqttActionListener {
+                override fun onSuccess(asyncActionToken: org.eclipse.paho.client.mqttv3.IMqttToken?) {
+                    // If shutdown began during CONNECT, complete cleanup after Paho reports
+                    // the late action; process ownership remains leased until close is proven.
+                    if (stopped.get()) disconnect()
+                }
                 override fun onFailure(
                     asyncActionToken: org.eclipse.paho.client.mqttv3.IMqttToken?,
                     exception: Throwable?
                 ) {
                     connecting.set(false)
-                    listener.onDisconnected(exception?.message ?: "Falha ao conectar")
+                    if (stopped.get()) disconnect()
+                    else notifyListener { listener.onDisconnected(exception?.message ?: "Falha ao conectar") }
                 }
             })
         } catch (t: Throwable) {
             connecting.set(false)
-            listener.onDisconnected(t.message ?: "Falha ao iniciar conexão")
+            notifyListener { listener.onDisconnected(t.message ?: "Falha ao iniciar conexão") }
         }
     }
 
@@ -146,11 +174,11 @@ internal class MqttPublisher @JvmOverloads constructor(
     fun publish(envelope: TelemetryEnvelope) {
         val topic = MqttTopicBuilder.build(envelope.topicPrefix, envelope.key)
         if (topic == null) {
-            listener.onPublishComplete(envelope, success = false, reason = "Tópico inválido")
+            notifyListener { listener.onPublishComplete(envelope, success = false, reason = "Tópico inválido") }
             return
         }
         if (!client.isConnected) {
-            listener.onPublishComplete(envelope, success = false, reason = "MQTT desconectado")
+            notifyListener { listener.onPublishComplete(envelope, success = false, reason = "MQTT desconectado") }
             return
         }
         val message = MqttMessage(envelope.toJson().toByteArray(Charsets.UTF_8)).apply {
@@ -161,27 +189,27 @@ internal class MqttPublisher @JvmOverloads constructor(
             publish = {
                 client.publish(topic, message, envelope.key, object : IMqttActionListener {
                     override fun onSuccess(asyncActionToken: org.eclipse.paho.client.mqttv3.IMqttToken?) {
-                        listener.onPublishComplete(envelope, success = true)
+                        notifyListener { listener.onPublishComplete(envelope, success = true) }
                     }
 
                     override fun onFailure(
                         asyncActionToken: org.eclipse.paho.client.mqttv3.IMqttToken?,
                         exception: Throwable?
                     ) {
-                        listener.onPublishComplete(
+                        notifyListener { listener.onPublishComplete(
                             envelope,
                             success = false,
                             reason = exception?.message ?: "Falha ao publicar"
-                        )
+                        ) }
                     }
                 })
             },
             onFailure = { error ->
-                listener.onPublishComplete(
+                notifyListener { listener.onPublishComplete(
                     envelope,
                     success = false,
                     reason = error.message ?: "Falha síncrona ao publicar"
-                )
+                ) }
             }
         )
     }
@@ -197,28 +225,9 @@ internal class MqttPublisher @JvmOverloads constructor(
                 onComplete(success)
             }
         }
-        val messages = try {
-            val marker = "/binary_sensor/"
-            if (!message.topic.contains(marker)) listOf(Triple(message.topic, message.payload, true))
-            else {
-                val json = JsonParser.parseString(message.payload).asJsonObject
-                val stateTopic = json.get("state_topic").asString
-                if (stateTopic.substringAfterLast('/') == "haval.power.ice") {
-                    listOf(Triple(message.topic, message.payload, true))
-                } else {
-                    val legacy = JsonObject().apply {
-                        addProperty("name", stateTopic.substringAfterLast('/'))
-                        add("unique_id", json.get("unique_id").deepCopy())
-                        add("state_topic", json.get("state_topic").deepCopy())
-                        add("value_template", json.get("value_template").deepCopy())
-                        add("device", json.get("device").deepCopy())
-                    }
-                    val legacyTopic = message.topic.replaceFirst(marker, "/sensor/")
-                    listOf(Triple(legacyTopic, legacy.toString(), false), Triple(legacyTopic, "", true),
-                        Triple(message.topic, message.payload, true))
-                }
-            }
-        } catch (_: Throwable) { complete(false); return }
+        // A discovery publication must never synthesize, overwrite, or delete
+        // any other retained config, regardless of domain or transport.
+        val messages = listOf(Triple(message.topic, message.payload, true))
         fun send(index: Int) {
             if (completed.get()) return
             val allowed = DiscoveryDispatchGate.dispatch(discoveryAllowed) {
@@ -247,30 +256,196 @@ internal class MqttPublisher @JvmOverloads constructor(
         send(0)
     }
 
-    fun disconnect(onComplete: () -> Unit = {}) {
+    @Synchronized fun disconnect(onComplete: (Boolean) -> Unit = {}) {
+        synchronized(listenerLock) { stopped.set(true) }
         synchronized(discoveryDispatchLock) { discoveryGeneration.incrementAndGet() }
         synchronized(subscriptionLock) {
             subscriptionGeneration.incrementAndGet()
             subscriptionRetry.getAndSet(null)?.cancel(false)
         }
-        Thread({
-            try {
-                runCatching {
-                    MqttClientShutdown.disconnectThenClose(
-                        disconnect = {
-                            if (client.isConnected) {
-                                client.disconnect(DISCONNECT_TIMEOUT_MS).waitForCompletion(DISCONNECT_TIMEOUT_MS)
-                            }
-                        },
-                        close = { runCatching { client.close() } }
-                    )
+        val startWorker = synchronized(disconnectLock) {
+            if (disconnectConfirmed) {
+                false
+            } else {
+                disconnectCallbacks += onComplete
+                if (disconnecting) false
+                else {
+                    disconnecting = true
+                    true
                 }
+            }
+        }
+        if (!startWorker) {
+            val alreadyClosed = synchronized(disconnectLock) { disconnectConfirmed }
+            if (alreadyClosed) runCatching { onComplete(true) }
+            return
+        }
+
+        Thread({
+            var closed = false
+            var listenerTimedOut = false
+            val token = connectToken
+            val wss = wssFactory
+            val cancellable = wss != null
+            try {
+                // Close the WSS transport first where it is cancellable. For a normal
+                // Paho CONNECT, wait for its action token: CLIENT_CLOSED can be reported
+                // before the outstanding socket has actually left its CONNECT state.
+                if (!client.isConnected && cancellable) {
+                    wss?.shutdown()
+
+                }
+                val connectDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(
+                    CONNECT_TIMEOUT_SECONDS * 1_000L + DISCONNECT_TIMEOUT_MS
+                )
+                var interrupted = false
+                while (token != null && !token.isComplete && System.nanoTime() < connectDeadline) {
+                    if (cancellable && !connecting.get() && closeIfPahoDisconnected()) {
+                        closed = true
+                        break
+                    }
+                    val remainingMs = TimeUnit.NANOSECONDS.toMillis(connectDeadline - System.nanoTime()).coerceAtLeast(1L)
+                    try { token.waitForCompletion(minOf(250L, remainingMs)) }
+                    catch (_: org.eclipse.paho.client.mqttv3.MqttException) { }
+                    if (!token.isComplete) {
+                        try { Thread.sleep(25) } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            interrupted = true
+                            break
+                        }
+                    }
+                }
+                while (!closed && token?.isComplete == true && connecting.get() && System.nanoTime() < connectDeadline) {
+                    try { Thread.sleep(25) } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        interrupted = true
+                        break
+                    }
+                }
+                val connectSettled = !interrupted && (token == null || token.isComplete) && !connecting.get()
+                if (!connectSettled && cancellable) {
+                    // Paho can settle its state just after the action token's bounded wait.
+                    // Give the cancelled transport one last bounded chance to close internally.
+                    val closeDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DISCONNECT_TIMEOUT_MS)
+                    while (!closed && System.nanoTime() < closeDeadline) {
+                        closed = !connecting.get() && closeIfPahoDisconnected()
+                        if (!closed) {
+                            try { Thread.sleep(25) } catch (_: InterruptedException) {
+                                Thread.currentThread().interrupt()
+                                break
+                            }
+                        }
+                    }
+                }
+                if (connectSettled || closed || cancellable) {
+                    if (client.isConnected) {
+                        val disconnectToken = runCatching { client.disconnect(DISCONNECT_TIMEOUT_MS) }.getOrNull()
+                        if (disconnectToken != null) runCatching { disconnectToken.waitForCompletion(DISCONNECT_TIMEOUT_MS) }
+                    }
+                    wss?.shutdown()
+                    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DISCONNECT_TIMEOUT_MS)
+                    while (true) {
+                        try {
+                            // Paho 1.2.5 close() during DISCONNECTING silently sets
+                            // closePending; that can also prevent shutdownConnection.
+                            // Probe via public disconnect(), but only after CONNECT has settled.
+                            client.disconnect(1)
+                        } catch (e: org.eclipse.paho.client.mqttv3.MqttException) {
+                            when (e.reasonCode) {
+                                org.eclipse.paho.client.mqttv3.MqttException.REASON_CODE_CLIENT_CLOSED.toInt() -> {
+                                    closed = true
+                                    break
+                                }
+                                org.eclipse.paho.client.mqttv3.MqttException.REASON_CODE_CLIENT_ALREADY_DISCONNECTED.toInt() -> {
+                                    // Only attempt close after disconnect processing finished;
+                                    // a subsequent probe must still confirm CLIENT_CLOSED.
+                                    try { client.close() } catch (_: org.eclipse.paho.client.mqttv3.MqttException) { }
+                                }
+                                org.eclipse.paho.client.mqttv3.MqttException.REASON_CODE_CONNECT_IN_PROGRESS.toInt(),
+                                org.eclipse.paho.client.mqttv3.MqttException.REASON_CODE_CLIENT_CONNECTED.toInt(),
+                                org.eclipse.paho.client.mqttv3.MqttException.REASON_CODE_CLIENT_DISCONNECTING.toInt() -> Unit
+                                else -> try { client.close() } catch (_: org.eclipse.paho.client.mqttv3.MqttException) { break }
+                            }
+                        }
+                        if (System.nanoTime() >= deadline) break
+                        try { Thread.sleep(25) } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            break
+                        }
+                    }
+                }
+                // Paho resolves DNS before createSocket(); cancellation cannot stop
+                // that resolver. Retain the lease until CONNECT's callback settles.
+                if (connecting.get()) closed = false
+                if (closed) {
+                    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DISCONNECT_TIMEOUT_MS)
+                    synchronized(listenerLock) {
+                        while (activeListeners != 0) {
+                            val remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+                            if (remaining <= 0) { closed = false; listenerTimedOut = true; break }
+                            listenerLock.wait(remaining)
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                closed = false
             } finally {
-                onComplete()
+                runCatching { wss?.shutdown() }
+                val callbacks = synchronized(disconnectLock) {
+                    disconnecting = false
+                    if (closed) {
+                        disconnectConfirmed = true
+                        disconnectCallbacks.toList().also { disconnectCallbacks.clear() }
+                    } else {
+                        // Keep callbacks registered: the late CONNECT action can invoke
+                        // disconnect again, and its confirmed close must release the lease.
+                        disconnectCallbacks.toList()
+                    }
+                }
+                if (!closed) runCatching { listener.onDisconnected("Falha ao encerrar MQTT") }
+                callbacks.forEach { callback -> runCatching { callback(closed) } }
+                // If the last listener finished between the timeout and the worker
+                // releasing disconnecting, its own retry joined this worker. Retry now.
+                if (listenerTimedOut && synchronized(listenerLock) { activeListeners == 0 }) disconnect()
             }
         }, "MqttGatewayDisconnect").apply {
             isDaemon = true
             start()
+        }
+    }
+
+    private fun notifyListener(action: () -> Unit) {
+        synchronized(listenerLock) {
+            if (stopped.get()) return
+            activeListeners++
+        }
+        try { action() } finally {
+            synchronized(listenerLock) {
+                activeListeners--
+                listenerLock.notifyAll()
+            }
+            if (stopped.get()) disconnect()
+        }
+    }
+
+    private fun closeIfPahoDisconnected(): Boolean {
+        try {
+            client.disconnect(1)
+            return false
+        } catch (e: org.eclipse.paho.client.mqttv3.MqttException) {
+            return when (e.reasonCode) {
+                org.eclipse.paho.client.mqttv3.MqttException.REASON_CODE_CLIENT_CLOSED.toInt() -> true
+                org.eclipse.paho.client.mqttv3.MqttException.REASON_CODE_CLIENT_ALREADY_DISCONNECTED.toInt() -> {
+                    try { client.close() } catch (_: org.eclipse.paho.client.mqttv3.MqttException) { return false }
+                    try {
+                        client.disconnect(1)
+                        false
+                    } catch (closed: org.eclipse.paho.client.mqttv3.MqttException) {
+                        closed.reasonCode == org.eclipse.paho.client.mqttv3.MqttException.REASON_CODE_CLIENT_CLOSED.toInt()
+                    }
+                }
+                else -> false
+            }
         }
     }
 

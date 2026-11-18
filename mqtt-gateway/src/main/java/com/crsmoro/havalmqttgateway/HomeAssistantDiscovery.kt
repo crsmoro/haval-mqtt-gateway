@@ -87,7 +87,12 @@ object HomeAssistantDiscovery {
             payload["payload_off"] = "0"
             "binary_sensor"
         } else "sensor"
-        return Message("$discoveryRoot/$component/$node/$objectId/config", Gson().toJson(payload))
+        return Message("$discoveryRoot/$component/$vin/$objectId/config", Gson().toJson(payload))
+    }
+
+    // Publication uses the same literal VIN topic; it never retires old configs.
+    fun buildForPublication(vin: String, key: String, dataPrefix: String): Message? {
+        return build(vin, key, dataPrefix)
     }
 
     private val segmentPattern = Regex("[A-Za-z0-9_.-]+")

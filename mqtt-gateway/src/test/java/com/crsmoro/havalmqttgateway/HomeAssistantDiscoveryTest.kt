@@ -9,6 +9,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HomeAssistantDiscoveryTest {
+    @Test fun publicationUsesLiteralNodeWithoutChangingPayload() {
+        val method = HomeAssistantDiscovery::class.java.methods.firstOrNull {
+            it.name == "buildForPublication" && it.parameterCount == 3
+        }
+        assertTrue("Safe publication builder is missing", method != null)
+        val actual = method!!.invoke(HomeAssistantDiscovery, "VIN123", "car.basic.vehicle_speed", "gwm/haval") as HomeAssistantDiscovery.Message
+        val desired = HomeAssistantDiscovery.build("VIN123", "car.basic.vehicle_speed")!!
+        assertEquals(desired.payload, actual.payload)
+        assertEquals(desired.topic, actual.topic)
+    }
     @Test fun everySelectedReadOnlyObservationCanHaveAnEntity() {
         (IndependentVehicleState.keys + listOf("haval.power.ice", "haval.power.flow")).forEach { key ->
             assertTrue("No discovery for $key", HomeAssistantDiscovery.build("VIN123", key) != null)
@@ -26,7 +36,8 @@ class HomeAssistantDiscoveryTest {
         assertEquals("1", payload.get("payload_on").asString)
         assertEquals("0", payload.get("payload_off").asString)
         assertEquals("vin_56494e313233_key_686176616c2e706f7765722e696365", payload.get("unique_id").asString)
-        assertTrue(message.topic.endsWith("/vin_56494e313233/key_686176616c2e706f7765722e696365/config"))
+        assertEquals("homeassistant/binary_sensor/VIN123/key_686176616c2e706f7765722e696365/config", message.topic)
+        assertEquals("vin_56494e313233", payload.getAsJsonObject("device").getAsJsonArray("identifiers")[0].asString)
         assertFalse(payload.has("device_class"))
         assertNotEquals(payload.get("unique_id").asString, otherPayload.get("unique_id").asString)
         assertTrue(HomeAssistantDiscovery.build("VIN123", "haval.power.ICE")!!.topic.startsWith("homeassistant/sensor/"))
@@ -94,6 +105,19 @@ class HomeAssistantDiscoveryTest {
         assertTrue(same.topic.startsWith("ha/sensor/"))
         assertTrue(original.topic.endsWith("/config"))
         assertEquals("site/haval/VIN123/car.foo_bar", json(same).get("state_topic").asString)
+    }
+
+    @Test
+    fun literalVinAndKeyCaseArePreservedWithoutChangingIdentityOrState() {
+        val vin = "1hGCM82633a004352"
+        val key = "car.basic.left_turn_Indicator_light_status"
+        val message = HomeAssistantDiscovery.build(vin, key, "site/haval", "ha")!!
+        val payload = JsonParser.parseString(message.payload).asJsonObject
+        assertEquals("ha/sensor/1hGCM82633a004352/key_6361722e62617369632e6c6566745f7475726e5f496e64696361746f725f6c696768745f737461747573/config", message.topic)
+        assertEquals("vin_316847434d383236333361303034333532_key_6361722e62617369632e6c6566745f7475726e5f496e64696361746f725f6c696768745f737461747573", payload.get("unique_id").asString)
+        assertEquals("vin_316847434d383236333361303034333532", payload.getAsJsonObject("device").getAsJsonArray("identifiers")[0].asString)
+        assertEquals("site/haval/$vin/$key", payload.get("state_topic").asString)
+        assertEquals("{{ value_json.raw_value }}", payload.get("value_template").asString)
     }
 
     @Test
