@@ -171,7 +171,7 @@ internal class MqttPublisher @JvmOverloads constructor(
 
     fun isConnected(): Boolean = client.isConnected
 
-    fun publish(envelope: TelemetryEnvelope) {
+    fun publish(envelope: TelemetryEnvelope, propertyAllowed: () -> Boolean = { true }) {
         val topic = MqttTopicBuilder.build(envelope.topicPrefix, envelope.key)
         if (topic == null) {
             notifyListener { listener.onPublishComplete(envelope, success = false, reason = "Tópico inválido") }
@@ -183,14 +183,15 @@ internal class MqttPublisher @JvmOverloads constructor(
                 add(GpsLocationContract.attributesTopic(topic) to envelope.rawValue)
             }
         }
-        publishNext(envelope, messages, 0, AtomicBoolean(false))
+        publishNext(envelope, messages, 0, AtomicBoolean(false), propertyAllowed)
     }
 
     private fun publishNext(
         envelope: TelemetryEnvelope,
         messages: List<Pair<String, String>>,
         index: Int,
-        completed: AtomicBoolean
+        completed: AtomicBoolean,
+        propertyAllowed: () -> Boolean
     ) {
         if (completed.get()) return
         if (!client.isConnected) {
@@ -202,11 +203,12 @@ internal class MqttPublisher @JvmOverloads constructor(
             qos = QOS_AT_LEAST_ONCE
             isRetained = false
         }
-        MqttPublishGuard.execute(
+        val allowed = DiscoveryDispatchGate.dispatch(propertyAllowed) {
+          MqttPublishGuard.execute(
             publish = {
                 client.publish(topic, message, "${envelope.key}:$index", object : IMqttActionListener {
                     override fun onSuccess(asyncActionToken: org.eclipse.paho.client.mqttv3.IMqttToken?) {
-                        if (index + 1 < messages.size) publishNext(envelope, messages, index + 1, completed)
+                        if (index + 1 < messages.size) publishNext(envelope, messages, index + 1, completed, propertyAllowed)
                         else completePublish(envelope, completed, true, null)
                     }
 
@@ -219,7 +221,9 @@ internal class MqttPublisher @JvmOverloads constructor(
             onFailure = { error ->
                 completePublish(envelope, completed, false, error.message ?: "Falha síncrona ao publicar")
             }
-        )
+          )
+        }
+        if (!allowed) completePublish(envelope, completed, true, null)
     }
 
     private fun completePublish(envelope: TelemetryEnvelope, completed: AtomicBoolean, success: Boolean, reason: String?) {
@@ -229,6 +233,10 @@ internal class MqttPublisher @JvmOverloads constructor(
     }
 
     fun publishDiscovery(message: HomeAssistantDiscovery.Message, onComplete: (Boolean) -> Unit) {
+        publishDiscovery(message, { true }, onComplete)
+    }
+
+    fun publishDiscovery(message: HomeAssistantDiscovery.Message, propertyAllowed: () -> Boolean, onComplete: (Boolean) -> Unit) {
         val completed = AtomicBoolean(false)
         val timeout = AtomicReference<ScheduledFuture<*>?>()
         val generation = discoveryGeneration.get()
@@ -244,7 +252,7 @@ internal class MqttPublisher @JvmOverloads constructor(
         val messages = listOf(Triple(message.topic, message.payload, true))
         fun send(index: Int) {
             if (completed.get()) return
-            val allowed = DiscoveryDispatchGate.dispatch(discoveryAllowed) {
+            val allowed = DiscoveryDispatchGate.dispatch({ discoveryAllowed() && propertyAllowed() }) {
                 synchronized(discoveryDispatchLock) {
                     if (completed.get()) return@dispatch
                     if (generation != discoveryGeneration.get() || !client.isConnected) {
