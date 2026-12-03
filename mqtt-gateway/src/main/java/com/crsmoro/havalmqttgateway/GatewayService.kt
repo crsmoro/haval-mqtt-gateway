@@ -472,7 +472,7 @@ class GatewayService : Service(), MqttPublisher.Listener {
                 if (stopped) return@post
                 val config = configStore.load()
                 val prefix = MqttTopicBuilder.normalizePrefix(config.topicPrefix) ?: return@post
-                val envelope = TelemetryEnvelope(prefix, "haval.gps.location", raw,
+                val envelope = TelemetryEnvelope(prefix, GpsLocationContract.KEY, raw,
                     Instant.ofEpochMilli(locationTime), sequence.incrementAndGet(), 0,
                     source = "android_gps", sourceTrust = "android_location_manager")
                 lastGpsEnvelope = envelope

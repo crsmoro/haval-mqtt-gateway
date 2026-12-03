@@ -31,7 +31,9 @@ object HomeAssistantDiscovery {
         val dataRoot = normalizePrefix(dataPrefix) ?: return null
         val discoveryRoot = normalizePrefix(discoveryPrefix) ?: return null
         val node = "vin_" + encode(vin)
-        val objectId = "key_" + encode(key)
+        // Keep the old GPS discovery identity so HA updates the existing entity in place.
+        val identityKey = if (key == GpsLocationContract.KEY) GpsLocationContract.LEGACY_KEY else key
+        val objectId = "key_" + encode(identityKey)
         val payload = linkedMapOf(
             "name" to HomeAssistantEntityMetadata.name(key),
             "unique_id" to "${node}_${objectId}",
@@ -39,12 +41,11 @@ object HomeAssistantDiscovery {
             "value_template" to "{{ value_json.raw_value }}",
             "device" to mapOf("identifiers" to listOf(node), "name" to "Haval $vin")
         )
-        if (key == "haval.gps.location") {
+        if (key == GpsLocationContract.KEY) {
             payload.remove("state_topic")
             payload.remove("value_template")
-            payload["name"] = "Localização GPS multimídia"
-            payload["json_attributes_topic"] = "$dataRoot/$vin/$key"
-            payload["json_attributes_template"] = "{{ value_json.raw_value }}"
+            payload["name"] = "Localização GPS"
+            payload["json_attributes_topic"] = GpsLocationContract.attributesTopic("$dataRoot/$vin/$key")
             payload["source_type"] = "gps"
             return Message("$discoveryRoot/device_tracker/$vin/$objectId/config", Gson().toJson(payload))
         }

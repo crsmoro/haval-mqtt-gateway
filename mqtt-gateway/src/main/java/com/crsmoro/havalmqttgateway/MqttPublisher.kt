@@ -177,41 +177,55 @@ internal class MqttPublisher @JvmOverloads constructor(
             notifyListener { listener.onPublishComplete(envelope, success = false, reason = "Tópico inválido") }
             return
         }
+        val messages = buildList {
+            add(topic to envelope.toJson())
+            if (envelope.key == GpsLocationContract.KEY) {
+                add(GpsLocationContract.attributesTopic(topic) to envelope.rawValue)
+            }
+        }
+        publishNext(envelope, messages, 0, AtomicBoolean(false))
+    }
+
+    private fun publishNext(
+        envelope: TelemetryEnvelope,
+        messages: List<Pair<String, String>>,
+        index: Int,
+        completed: AtomicBoolean
+    ) {
+        if (completed.get()) return
         if (!client.isConnected) {
-            notifyListener { listener.onPublishComplete(envelope, success = false, reason = "MQTT desconectado") }
+            completePublish(envelope, completed, false, "MQTT desconectado")
             return
         }
-        val message = MqttMessage(envelope.toJson().toByteArray(Charsets.UTF_8)).apply {
+        val (topic, payload) = messages[index]
+        val message = MqttMessage(payload.toByteArray(Charsets.UTF_8)).apply {
             qos = QOS_AT_LEAST_ONCE
             isRetained = false
         }
         MqttPublishGuard.execute(
             publish = {
-                client.publish(topic, message, envelope.key, object : IMqttActionListener {
+                client.publish(topic, message, "${envelope.key}:$index", object : IMqttActionListener {
                     override fun onSuccess(asyncActionToken: org.eclipse.paho.client.mqttv3.IMqttToken?) {
-                        notifyListener { listener.onPublishComplete(envelope, success = true) }
+                        if (index + 1 < messages.size) publishNext(envelope, messages, index + 1, completed)
+                        else completePublish(envelope, completed, true, null)
                     }
 
                     override fun onFailure(
                         asyncActionToken: org.eclipse.paho.client.mqttv3.IMqttToken?,
                         exception: Throwable?
-                    ) {
-                        notifyListener { listener.onPublishComplete(
-                            envelope,
-                            success = false,
-                            reason = exception?.message ?: "Falha ao publicar"
-                        ) }
-                    }
+                    ) = completePublish(envelope, completed, false, exception?.message ?: "Falha ao publicar")
                 })
             },
             onFailure = { error ->
-                notifyListener { listener.onPublishComplete(
-                    envelope,
-                    success = false,
-                    reason = error.message ?: "Falha síncrona ao publicar"
-                ) }
+                completePublish(envelope, completed, false, error.message ?: "Falha síncrona ao publicar")
             }
         )
+    }
+
+    private fun completePublish(envelope: TelemetryEnvelope, completed: AtomicBoolean, success: Boolean, reason: String?) {
+        if (completed.compareAndSet(false, true)) {
+            notifyListener { listener.onPublishComplete(envelope, success, reason) }
+        }
     }
 
     fun publishDiscovery(message: HomeAssistantDiscovery.Message, onComplete: (Boolean) -> Unit) {

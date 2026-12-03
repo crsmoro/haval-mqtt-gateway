@@ -101,7 +101,7 @@ class MainActivity : Activity() {
         }
         content.addView(publishHomeAssistant)
         content.addView(TextView(this).apply {
-            text = "Privacidade: telemetria inclui VIN, dados de ocupantes e, se você autorizar GPS, localização precisa do veículo. Use TLS e restrinja o acesso ao broker. A localização é publicada em ${config.topicPrefix}/haval/<VIN>/haval.gps.location. Não use estes dados para decisões de segurança veicular."
+            text = "Privacidade: telemetria inclui VIN, dados de ocupantes e, se você autorizar GPS, localização precisa do veículo. Use TLS e restrinja o acesso ao broker. A localização é publicada em ${config.topicPrefix}/haval/<VIN>/car.gps.location; os atributos do Home Assistant, em ${config.topicPrefix}/haval/<VIN>/car.gps.location/attributes. Não use estes dados para decisões de segurança veicular."
             textSize = 12f
             setPadding(0, dp(8), 0, dp(6))
         })
