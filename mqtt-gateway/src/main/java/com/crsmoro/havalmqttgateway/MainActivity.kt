@@ -15,6 +15,8 @@ import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Spinner
+import android.widget.ArrayAdapter
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
@@ -29,6 +31,7 @@ class MainActivity : Activity() {
     private lateinit var topicPrefix: EditText
     private lateinit var autoStart: CheckBox
     private lateinit var publishHomeAssistant: CheckBox
+    private lateinit var propertyStore: PropertyPublicationSettingsStore
 
     private lateinit var clearPassword: CheckBox
     private lateinit var statusView: TextView
@@ -86,7 +89,7 @@ class MainActivity : Activity() {
             setPadding(0, dp(3), 0, dp(10))
         })
         content.addView(TextView(this).apply {
-            text = "O VIN é incluído no tópico; o gateway aguarda um VIN válido antes de publicar."
+            text = "O VIN válido é incluído no tópico; o gateway aguarda sua identificação antes de publicar."
             textSize = 12f
             setPadding(0, dp(3), 0, dp(8))
         })
@@ -100,8 +103,13 @@ class MainActivity : Activity() {
             isChecked = config.publishHomeAssistant
         }
         content.addView(publishHomeAssistant)
+        content.addView(Button(this).apply {
+            text = "Propriedades MQTT"
+            minHeight = dp(56)
+            setOnClickListener { startActivity(Intent(this@MainActivity, PropertySettingsActivity::class.java)) }
+        })
         content.addView(TextView(this).apply {
-            text = "Privacidade: telemetria inclui VIN, dados de ocupantes e, se você autorizar GPS, localização precisa do veículo. Use TLS e restrinja o acesso ao broker. A localização é publicada em ${config.topicPrefix}/haval/<VIN>/haval.gps.location. Não use estes dados para decisões de segurança veicular."
+            text = "Privacidade: telemetria inclui VIN, dados de ocupantes e, se você autorizar GPS, localização precisa do veículo. Use TLS e restrinja o acesso ao broker. A localização é publicada em ${config.topicPrefix}/haval/<VIN>/car.gps.location; os atributos do Home Assistant, em ${config.topicPrefix}/haval/<VIN>/car.gps.location/attributes. Não use estes dados para decisões de segurança veicular."
             textSize = 12f
             setPadding(0, dp(8), 0, dp(6))
         })

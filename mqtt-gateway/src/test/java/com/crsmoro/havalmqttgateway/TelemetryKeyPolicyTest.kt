@@ -10,7 +10,8 @@ class TelemetryKeyPolicyTest {
         assertTrue(TelemetryKeyPolicy.isPublishable("car.basic.vehicle_speed"))
         assertTrue(TelemetryKeyPolicy.isPublishable("car.ev_info.cur_battery_power_percentage"))
         assertTrue(TelemetryKeyPolicy.isPublishable("haval.power.flow"))
-        assertTrue(TelemetryKeyPolicy.isPublishable("haval.gps.location"))
+        assertTrue(TelemetryKeyPolicy.isPublishable("car.gps.location"))
+        assertFalse(TelemetryKeyPolicy.isPublishable("haval.gps.location"))
         assertFalse(TelemetryKeyPolicy.isPublishable("haval.gps.raw_nmea"))
     }
 

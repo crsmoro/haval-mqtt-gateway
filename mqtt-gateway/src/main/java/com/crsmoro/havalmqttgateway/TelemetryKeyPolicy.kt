@@ -20,7 +20,7 @@ object TelemetryKeyPolicy {
         if (normalized in commandOnlyKeys || commandOnlyPrefixes.any(normalized::startsWith)) return false
         if (commandSuffixes.any(normalized::endsWith) || ".request_" in normalized) return false
         if (key.startsWith("car.")) return true
-        return key.startsWith("haval.power.") || key == "haval.gps.location"
+        return key.startsWith("haval.power.")
     }
 
     fun isPublishableValue(value: String?): Boolean =

@@ -10,6 +10,33 @@ import android.os.Bundle
 import androidx.core.content.ContextCompat
 import com.google.gson.Gson
 
+internal object GpsLocationContract {
+    const val KEY = "car.gps.location"
+    const val LEGACY_KEY = "haval.gps.location"
+    const val ATTRIBUTES_SUFFIX = "/attributes"
+
+    fun attributesTopic(dataTopic: String): String = dataTopic + ATTRIBUTES_SUFFIX
+}
+
+internal object GpsLocationPayload {
+    private val gson = Gson()
+
+    fun toJson(latitude: Double, longitude: Double, accuracyMeters: Float?): String? {
+        if (!latitude.isFinite() || !longitude.isFinite() ||
+            latitude !in -90.0..90.0 || longitude !in -180.0..180.0) return null
+        val attributes = linkedMapOf<String, Any>(
+            "tracking_type" to "position",
+            "source_type" to "gps",
+            "latitude" to latitude,
+            "longitude" to longitude
+        )
+        if (accuracyMeters != null && accuracyMeters.isFinite() && accuracyMeters >= 0f) {
+            attributes["gps_accuracy"] = accuracyMeters
+        }
+        return gson.toJson(attributes)
+    }
+}
+
 /** Read-only Android GPS source. Requires explicit foreground location permission. */
 internal class GpsLocationSource(
     context: Context,
@@ -25,14 +52,11 @@ internal class GpsLocationSource(
         if (listener != null) return true
         val callback = object : LocationListener {
             override fun onLocationChanged(location: Location) {
-                if (!location.latitude.isFinite() || !location.longitude.isFinite() ||
-                    location.latitude !in -90.0..90.0 || location.longitude !in -180.0..180.0) return
-                val payload = Gson().toJson(linkedMapOf(
-                    "latitude" to location.latitude,
-                    "longitude" to location.longitude,
-                    "accuracy_m" to if (location.hasAccuracy()) location.accuracy else null,
-                    "observed_at" to location.time
-                ))
+                val payload = GpsLocationPayload.toJson(
+                    location.latitude,
+                    location.longitude,
+                    if (location.hasAccuracy()) location.accuracy else null
+                ) ?: return
                 onLocation(payload, location.time)
             }
             @Deprecated("Deprecated by Android")

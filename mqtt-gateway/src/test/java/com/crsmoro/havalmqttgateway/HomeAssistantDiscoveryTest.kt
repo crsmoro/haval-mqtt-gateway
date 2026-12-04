@@ -19,6 +19,26 @@ class HomeAssistantDiscoveryTest {
         assertEquals(desired.payload, actual.payload)
         assertEquals(desired.topic, actual.topic)
     }
+    @Test fun gpsLocationUsesDirectAttributesTopicAndPreservesEntityIdentity() {
+        val message = HomeAssistantDiscovery.build("VIN123", "car.gps.location")!!
+        val payload = JsonParser.parseString(message.payload).asJsonObject
+        assertEquals(
+            "homeassistant/device_tracker/VIN123/key_686176616c2e6770732e6c6f636174696f6e/config",
+            message.topic
+        )
+        assertEquals("Localização GPS", payload.get("name").asString)
+        assertEquals("gps", payload.get("source_type").asString)
+        assertEquals("gwm/haval/VIN123/car.gps.location/attributes", payload.get("json_attributes_topic").asString)
+        assertFalse(payload.has("json_attributes_template"))
+        assertNull(payload.get("state_topic"))
+        assertNull(payload.get("value_template"))
+        assertNull(payload.get("unit_of_measurement"))
+        assertEquals(
+            "vin_56494e313233_key_686176616c2e6770732e6c6f636174696f6e",
+            payload.get("unique_id").asString
+        )
+    }
+
     @Test fun everySelectedReadOnlyObservationCanHaveAnEntity() {
         (IndependentVehicleState.keys + listOf("haval.power.ice", "haval.power.flow")).forEach { key ->
             assertTrue("No discovery for $key", HomeAssistantDiscovery.build("VIN123", key) != null)
