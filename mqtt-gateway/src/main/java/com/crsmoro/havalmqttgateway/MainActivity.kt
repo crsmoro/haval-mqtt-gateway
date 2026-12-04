@@ -32,9 +32,6 @@ class MainActivity : Activity() {
     private lateinit var autoStart: CheckBox
     private lateinit var publishHomeAssistant: CheckBox
     private lateinit var propertyStore: PropertyPublicationSettingsStore
-    private lateinit var propertySearch: EditText
-    private lateinit var propertyRows: LinearLayout
-    private var propertySettings = mutableMapOf<String, Long>()
 
     private lateinit var clearPassword: CheckBox
     private lateinit var statusView: TextView
@@ -58,8 +55,6 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = GatewayConfigStore(this)
-        propertyStore = PropertyPublicationSettingsStore(this)
-        propertySettings = (propertyStore.load() ?: PropertyPublicationSettingsStore.allowedKeys.associateWith { 0L }).toMutableMap()
         val config = store.load()
 
         val content = LinearLayout(this).apply {
@@ -108,30 +103,10 @@ class MainActivity : Activity() {
             isChecked = config.publishHomeAssistant
         }
         content.addView(publishHomeAssistant)
-        content.addView(TextView(this).apply {
-            text = "Propriedades MQTT (leitura): escolha quais propriedades publicar. GPS continua sujeito à autorização de localização. O VIN permanece apenas no tópico."
-            textSize = 14f
-            setPadding(0, dp(16), 0, dp(6))
-        })
-        propertySearch = EditText(this).apply {
-            hint = "Buscar propriedades"
-            setSingleLine(true)
-        }
-        content.addView(propertySearch)
-        propertyRows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        content.addView(propertyRows)
-        propertySearch.addTextChangedListener(object : android.text.TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = renderPropertyRows()
-            override fun afterTextChanged(s: android.text.Editable?) = Unit
-        })
-        renderPropertyRows()
         content.addView(Button(this).apply {
-            text = "Salvar propriedades"
-            setOnClickListener {
-                propertyStore.save(propertySettings)
-                Toast.makeText(this@MainActivity, "Preferências das propriedades salvas", Toast.LENGTH_SHORT).show()
-            }
+            text = "Propriedades MQTT"
+            minHeight = dp(56)
+            setOnClickListener { startActivity(Intent(this@MainActivity, PropertySettingsActivity::class.java)) }
         })
         content.addView(TextView(this).apply {
             text = "Privacidade: telemetria inclui VIN, dados de ocupantes e, se você autorizar GPS, localização precisa do veículo. Use TLS e restrinja o acesso ao broker. A localização é publicada em ${config.topicPrefix}/haval/<VIN>/car.gps.location; os atributos do Home Assistant, em ${config.topicPrefix}/haval/<VIN>/car.gps.location/attributes. Não use estes dados para decisões de segurança veicular."
@@ -264,41 +239,6 @@ class MainActivity : Activity() {
     private fun stopGateway() {
         startService(Intent(this, GatewayService::class.java).setAction(GatewayService.ACTION_STOP))
         statusView.text = "Parando gateway"
-    }
-
-    private fun renderPropertyRows() {
-        if (!::propertyRows.isInitialized) return
-        propertyRows.removeAllViews()
-        val query = if (::propertySearch.isInitialized) propertySearch.text.toString().trim().lowercase() else ""
-        val entries = VehicleKeyCatalog.entries.filter { it.source == VehicleKeyCatalog.Source.OEM_PROPERTY }
-            .map { it.key to (it.key.substringBeforeLast('.', "Outros")) } + (GpsLocationContract.KEY to "GPS")
-        for ((group, rows) in entries.filter { it.first.contains(query, ignoreCase = true) }
-            .groupBy { it.second }.toSortedMap()) {
-            propertyRows.addView(TextView(this).apply { text = group; textSize = 15f; setPadding(0, dp(8), 0, dp(2)) })
-            rows.sortedBy { it.first }.forEach { (key, _) ->
-                val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = android.view.Gravity.CENTER_VERTICAL }
-                row.addView(TextView(this).apply {
-                    text = key
-                    textSize = 12f
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                })
-                val labels = listOf("Desativada", "Ao mudar") + PropertyPublicationSettingsCodec.INTERVAL_OPTIONS_MS.map { "A cada ${it / 1000}s" }
-                val values = listOf(null, 0L) + PropertyPublicationSettingsCodec.INTERVAL_OPTIONS_MS
-                val spinner = Spinner(this).apply {
-                    adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, labels)
-                    val selected = values.indexOf(propertySettings[key]).let { if (it < 0) 0 else it }
-                    setSelection(selected)
-                    onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
-                        override fun onNothingSelected(parent: android.widget.AdapterView<*>?) = Unit
-                        override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: android.view.View?, position: Int, id: Long) {
-                            if (values[position] == null) propertySettings.remove(key) else propertySettings[key] = values[position]!!
-                        }
-                    }
-                }
-                row.addView(spinner)
-                propertyRows.addView(row)
-            }
-        }
     }
 
     private fun addField(parent: LinearLayout, label: String, value: String): EditText {

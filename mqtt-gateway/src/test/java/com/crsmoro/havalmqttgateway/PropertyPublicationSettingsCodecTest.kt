@@ -17,6 +17,20 @@ class PropertyPublicationSettingsCodecTest {
         ))
     }
 
+    @Test fun disablingAllClearsEveryDraftAndEncodesAnExplicitEmptyOptOut() {
+        val draft = mutableMapOf("car.basic.vehicle_speed" to 0L, GpsLocationContract.KEY to 5_000L)
+
+        PropertyPublicationSettingsCodec.disableAll(draft)
+
+        assertTrue(draft.isEmpty())
+        assertEquals(emptyMap<String, Long>(), PropertyPublicationSettingsCodec.decode(
+            PropertyPublicationSettingsCodec.encode(draft, allowed), allowed
+        ))
+        assertFalse(PropertyPublicationPolicy(PropertyPublicationSettingsCodec.decode(
+            PropertyPublicationSettingsCodec.encode(draft, allowed), allowed
+        )).isEnabled("car.basic.vehicle_speed"))
+    }
+
     @Test fun intervalsMustBeOneOfValidatedChoices() {
         assertTrue(PropertyPublicationSettingsCodec.isValidInterval(0L))
         assertTrue(PropertyPublicationSettingsCodec.isValidInterval(5_000L))

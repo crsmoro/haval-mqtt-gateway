@@ -42,6 +42,11 @@ internal object PropertyPublicationSettingsCodec {
     val INTERVAL_OPTIONS_MS = listOf(1_000L, 5_000L, 10_000L, 30_000L, 60_000L)
     fun isValidInterval(value: Long): Boolean = value == 0L || value in INTERVAL_OPTIONS_MS
 
+    fun disableAll(settings: MutableMap<String, Long>) = settings.clear()
+
+    fun encode(settings: Map<String, Long>, allowed: Set<String>): Set<String> =
+        sanitize(settings, allowed).map { "${it.key}=${it.value}" }.toSet()
+
     fun decode(raw: Set<String>?, allowed: Set<String>): Map<String, Long>? {
         if (raw == null) return null
         val values = linkedMapOf<String, Long>()
