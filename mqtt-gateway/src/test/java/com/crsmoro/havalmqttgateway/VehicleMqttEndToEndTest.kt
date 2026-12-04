@@ -10,6 +10,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -182,6 +184,70 @@ class VehicleMqttEndToEndTest {
                 assertFalse(attributes.has("raw_value"))
                 assertFalse(attributes.has("observed_at"))
             } finally {
+                val disconnected = CountDownLatch(1)
+                publisher.disconnect { disconnected.countDown() }
+                assertTrue("Publisher shutdown timed out", disconnected.await(5, TimeUnit.SECONDS))
+                executor.shutdownNow()
+            }
+        }
+    }
+
+    @Test fun gpsOptOutBeforeFirstPubackSuppressesAttributesWithoutRetryingCompletion() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            server.soTimeout = 10_000
+            val executor = Executors.newSingleThreadExecutor()
+            val firstPublish = CountDownLatch(1)
+            val allowAck = CountDownLatch(1)
+            val sawUnexpectedPublish = AtomicBoolean(false)
+            val serverTask = executor.submit<String> {
+                server.accept().use { socket ->
+                    socket.soTimeout = 1_000
+                    val input = DataInputStream(socket.getInputStream())
+                    val output = socket.getOutputStream()
+                    check(readPacket(input).first == 0x10) { "Expected MQTT CONNECT" }
+                    output.write(byteArrayOf(0x20, 0x02, 0x00, 0x00)); output.flush()
+                    val (header, body) = readPacket(input)
+                    check(header shr 4 == 3) { "Expected MQTT PUBLISH, got $header" }
+                    val topicLength = ((body[0].toInt() and 0xff) shl 8) or (body[1].toInt() and 0xff)
+                    val topic = String(body, 2, topicLength, Charsets.UTF_8)
+                    val packetIdOffset = 2 + topicLength
+                    firstPublish.countDown()
+                    check(allowAck.await(10, TimeUnit.SECONDS)) { "Test did not release PUBACK" }
+                    output.write(byteArrayOf(0x40, 0x02, body[packetIdOffset], body[packetIdOffset + 1])); output.flush()
+                    try { readPacket(input); sawUnexpectedPublish.set(true) }
+                    catch (_: java.net.SocketTimeoutException) { }
+                    topic
+                }
+            }
+            val connected = CountDownLatch(1)
+            val completed = CountDownLatch(1)
+            val completionCount = AtomicInteger()
+            val allowed = AtomicBoolean(true)
+            val publisher = MqttPublisher(temporaryFolder.newFolder("gps-opt-out-paho"),
+                GatewayConfig(true, false, "tcp://127.0.0.1:${server.localPort}", "", "test/fake"),
+                MqttCredentials.from("", null), object : MqttPublisher.Listener {
+                    override fun onConnected(reconnecting: Boolean) { connected.countDown() }
+                    override fun onDisconnected(reason: String) = Unit
+                    override fun onPublishComplete(envelope: TelemetryEnvelope, success: Boolean, reason: String?) {
+                        assertTrue("GPS completion should succeed after opted-out continuation", success)
+                        completionCount.incrementAndGet(); completed.countDown()
+                    }
+                })
+            try {
+                publisher.connect()
+                assertTrue("MQTT connection timed out", connected.await(10, TimeUnit.SECONDS))
+                val gps = """{"tracking_type":"position","source_type":"gps","latitude":-26.274366,"longitude":-48.873155}"""
+                publisher.publish(TelemetryEnvelope("test/fake/haval/VIN123", GpsLocationContract.KEY, gps, Instant.now(), 1, 0,
+                    source = "android_gps", sourceTrust = "android_location_manager")) { allowed.get() }
+                assertTrue("GPS state PUBLISH not received", firstPublish.await(10, TimeUnit.SECONDS))
+                DiscoveryDispatchGate.change { allowed.set(false) }
+                allowAck.countDown()
+                assertTrue("GPS completion timed out", completed.await(10, TimeUnit.SECONDS))
+                assertEquals("test/fake/haval/VIN123/car.gps.location", serverTask.get(5, TimeUnit.SECONDS))
+                assertFalse("GPS attributes were published after opt-out", sawUnexpectedPublish.get())
+                assertEquals("Completion must not be retried", 1, completionCount.get())
+            } finally {
+                allowAck.countDown()
                 val disconnected = CountDownLatch(1)
                 publisher.disconnect { disconnected.countDown() }
                 assertTrue("Publisher shutdown timed out", disconnected.await(5, TimeUnit.SECONDS))

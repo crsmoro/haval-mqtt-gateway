@@ -126,8 +126,13 @@ class GatewayService : Service(), MqttPublisher.Listener {
     private val publisherOwner = Any()
     private val serviceLifecycleGeneration = AtomicLong()
     private val vehicleState = IndependentVehicleState()
+    private val propertyStore by lazy { PropertyPublicationSettingsStore(this) }
+    private val propertyPolicy by lazy { PropertyPublicationPolicy(propertyStore.load()) }
+    private var propertyListener: AutoCloseable? = null
+    private val propertyDeadlineRunnable = Runnable { publishDueProperties() }
     private val queueLock = Any()
     private val pendingByKey = LinkedHashMap<String, TelemetryEnvelope>()
+    private val latestObservedByKey = LinkedHashMap<String, TelemetryEnvelope>()
     private val pendingBudget = PendingTelemetryBudget(MAX_PENDING_KEYS, MAX_PENDING_BYTES)
     private val publishRetryTracker = PublishRetryTracker(MAX_PUBLISH_ATTEMPTS)
     private val discoveryTracker = DiscoveryDeliveryTracker()
@@ -152,6 +157,23 @@ class GatewayService : Service(), MqttPublisher.Listener {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        propertyListener = propertyStore.registerListener {
+            mainHandler.post {
+                if (stopped) return@post
+                val newlyEnabled = propertyPolicy.replace(propertyStore.load())
+                mainHandler.removeCallbacks(propertyDeadlineRunnable)
+                synchronized(queueLock) { pendingByKey.keys.toList().filterNot(propertyPolicy::isEnabled).forEach { key -> pendingByKey.remove(key); pendingBudget.remove(key) } }
+                val cachedByKey = latestObservedByKey.toMap()
+                newlyEnabled.forEach { (key, _) ->
+                    cachedByKey[key]?.let { cached ->
+                        val replay = cached.copy(sequence = sequence.incrementAndGet(), cached = true)
+                        if (propertyPolicy.shouldPublish(key, replay.rawValue, android.os.SystemClock.elapsedRealtime())) enqueue(replay)
+                    }
+                }
+                schedulePropertyDeadline()
+                pumpQueue()
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -315,7 +337,7 @@ class GatewayService : Service(), MqttPublisher.Listener {
                         discoveryEpoch++
                         discoveryInFlight = false
                         discoveryTracker.reset()
-                        replaySnapshot()
+                        replaySnapshot(initializeOnChange = true)
                         pumpQueue()
                     }
                 }
@@ -399,6 +421,10 @@ class GatewayService : Service(), MqttPublisher.Listener {
                             apiReady = status == VehicleSource.Status.CONNECTED
                             vehicleState.onSourceStatus(status)
                             if (!apiReady) {
+                                lastGpsEnvelope = null
+                                latestObservedByKey.clear()
+                                propertyPolicy.clearAll()
+                                mainHandler.removeCallbacks(propertyDeadlineRunnable)
                                 discardPending()
                             }
                             val message = when (status) {
@@ -418,6 +444,10 @@ class GatewayService : Service(), MqttPublisher.Listener {
                             if (stopped || sourceGeneration != generation) return@post
                             if (key == "car.basic.vin_code" && !VehicleTopicIdentity.isValidVin(value)) {
                                 vehicleState.invalidateValue(key)
+                                lastGpsEnvelope = null
+                                latestObservedByKey.clear()
+                                propertyPolicy.clearAll()
+                                mainHandler.removeCallbacks(propertyDeadlineRunnable)
                                 discardPending()
                                 return@post
                             }
@@ -426,6 +456,9 @@ class GatewayService : Service(), MqttPublisher.Listener {
                             if (key == "car.basic.vin_code" && VehicleTopicIdentity.isValidVin(oldVin) &&
                                 VehicleTopicIdentity.isValidVin(value) && oldVin != value) {
                                 vehicleState.clear()
+                                latestObservedByKey.clear()
+                                propertyPolicy.clearAll()
+                                mainHandler.removeCallbacks(propertyDeadlineRunnable)
                                 discardPending()
                             }
                             if (key == "car.basic.vin_code" && VehicleTopicIdentity.isValidVin(value)) {
@@ -433,12 +466,12 @@ class GatewayService : Service(), MqttPublisher.Listener {
                             }
                             val envelope = vehicleState.observe(key, value,
                                 MqttTopicBuilder.normalizePrefix(prefix) ?: prefix,
-                                Instant.now(), sequence.incrementAndGet()) ?: return@post
-                            enqueue(envelope)
-                            vehicleState.observeDerived(key, value, envelope.topicPrefix, envelope.observedAt,
-                                sequence.incrementAndGet())?.let(::enqueue)
-                            vehicleState.observeFlow(key, value, envelope.topicPrefix, envelope.observedAt,
-                                sequence.incrementAndGet())?.let(::enqueue)
+                                Instant.now(), sequence.incrementAndGet())
+                            envelope?.let { candidate ->
+                                observeAndEnqueue(candidate)
+                                vehicleState.observeDerived(key, value, candidate.topicPrefix, candidate.observedAt, sequence.incrementAndGet())?.let(::observeAndEnqueue)
+                                vehicleState.observeFlow(key, value, candidate.topicPrefix, candidate.observedAt, sequence.incrementAndGet())?.let(::observeAndEnqueue)
+                            }
                             discardInvalidDerived()
                             pumpQueue()
                         }
@@ -447,6 +480,10 @@ class GatewayService : Service(), MqttPublisher.Listener {
                         mainHandler.post {
                             if (stopped || sourceGeneration != generation) return@post
                             vehicleState.invalidateValue(key)
+                            latestObservedByKey.remove(key); propertyPolicy.clear(key)
+                            listOf("haval.power.ice", "haval.power.flow").filter { it !in vehicleState.snapshot() }.forEach { derivedKey -> latestObservedByKey.remove(derivedKey); propertyPolicy.clear(derivedKey) }
+                            if (key == "car.basic.vin_code") { latestObservedByKey.clear(); lastGpsEnvelope = null; propertyPolicy.clearAll() }
+                            mainHandler.removeCallbacks(propertyDeadlineRunnable); schedulePropertyDeadline()
                             if (key == "car.basic.vin_code") discardPending()
                             else {
                                 synchronized(queueLock) {
@@ -476,7 +513,7 @@ class GatewayService : Service(), MqttPublisher.Listener {
                     Instant.ofEpochMilli(locationTime), sequence.incrementAndGet(), 0,
                     source = "android_gps", sourceTrust = "android_location_manager")
                 lastGpsEnvelope = envelope
-                enqueue(envelope)
+                observeAndEnqueue(envelope)
                 pumpQueue()
             }
         }
@@ -484,17 +521,54 @@ class GatewayService : Service(), MqttPublisher.Listener {
     }
 
     /** Republish last observations, not a fresh or atomic OEM read. */
-    private fun replaySnapshot() {
-        val snapshot = vehicleState.snapshot()
+    private fun replaySnapshot(initializeOnChange: Boolean = false) {
+        val snapshot = vehicleState.replay(configStore.load().topicPrefix, 0).filter { propertyPolicy.isEnabled(it.key) }
         val gps = lastGpsEnvelope
         if (snapshot.isEmpty() && gps == null) return
         val prefix = configStore.load().topicPrefix
         val normalized = MqttTopicBuilder.normalizePrefix(prefix) ?: prefix
-        if (snapshot.isNotEmpty()) {
-            val first = sequence.getAndAdd(snapshot.size.toLong()) + 1
-            vehicleState.replay(normalized, first).forEach(::enqueue)
+        snapshot.forEach { cached ->
+            val replay = cached.copy(topicPrefix = normalized, sequence = sequence.incrementAndGet(), cached = true)
+            if (if (initializeOnChange) propertyPolicy.initializeCached(replay.key, replay.rawValue, android.os.SystemClock.elapsedRealtime()) else propertyPolicy.shouldPublish(replay.key, replay.rawValue, android.os.SystemClock.elapsedRealtime())) enqueue(replay)
         }
-        gps?.let { enqueue(it.copy(topicPrefix = normalized, sequence = sequence.incrementAndGet(), cached = true)) }
+        gps?.takeIf { propertyPolicy.isEnabled(it.key) }?.let { cached ->
+            val replay = cached.copy(topicPrefix = normalized, sequence = sequence.incrementAndGet(), cached = true)
+            if (if (initializeOnChange) propertyPolicy.initializeCached(replay.key, replay.rawValue, android.os.SystemClock.elapsedRealtime()) else propertyPolicy.shouldPublish(replay.key, replay.rawValue, android.os.SystemClock.elapsedRealtime())) enqueue(replay)
+        }
+    }
+
+    private fun publishDueProperties() {
+        if (stopped) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        latestObservedByKey.values.toList().forEach { envelope ->
+            val due = propertyPolicy.dueAt(envelope.key)
+            if (due != null && due <= now && propertyPolicy.isEnabled(envelope.key) && propertyPolicy.shouldPublish(envelope.key, envelope.rawValue, now)) enqueue(envelope.copy(sequence = sequence.incrementAndGet(), cached = true))
+        }
+        pumpQueue(); schedulePropertyDeadline()
+    }
+
+    private fun schedulePropertyDeadline() {
+        mainHandler.removeCallbacks(propertyDeadlineRunnable)
+        val now = android.os.SystemClock.elapsedRealtime()
+        val due = latestObservedByKey.keys.mapNotNull(propertyPolicy::dueAt).minOrNull() ?: return
+        mainHandler.postDelayed(propertyDeadlineRunnable, (due - now).coerceAtLeast(0L))
+    }
+
+    private fun observeAndEnqueue(envelope: TelemetryEnvelope) {
+        latestObservedByKey[envelope.key] = envelope
+        propertyPolicy.observe(envelope.key, envelope.rawValue)
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (propertyPolicy.isEnabled(envelope.key) && propertyPolicy.shouldPublish(envelope.key, envelope.rawValue, now)) enqueue(envelope)
+        else synchronized(queueLock) {
+            if (pendingByKey.containsKey(envelope.key)) {
+                pendingByKey.remove(envelope.key)
+                pendingByKey[envelope.key] = envelope
+                val evicted = pendingBudget.put(envelope.key, envelope.rawValue)
+                evicted.forEach(pendingByKey::remove)
+                if (evicted.isNotEmpty()) Log.w(TAG, "Pending MQTT state budget reached; dropped ${evicted.size} oldest key(s)")
+            }
+        }
+        schedulePropertyDeadline()
     }
 
     private fun closeVehicleSource() {
@@ -503,6 +577,7 @@ class GatewayService : Service(), MqttPublisher.Listener {
         vehicleSource = null
         apiReady = false
         vehicleState.clear()
+        latestObservedByKey.clear(); mainHandler.removeCallbacks(propertyDeadlineRunnable)
         lastValidVin = null
         source?.close()
         gpsSource?.close()
@@ -528,6 +603,7 @@ class GatewayService : Service(), MqttPublisher.Listener {
     }
 
     private fun enqueue(envelope: TelemetryEnvelope) {
+        if (!propertyPolicy.isEnabled(envelope.key)) return
         synchronized(queueLock) {
             // Coalesce offline bursts to the latest state per key.
             pendingByKey.remove(envelope.key)
@@ -559,13 +635,13 @@ class GatewayService : Service(), MqttPublisher.Listener {
                 val activePublisher = publisher ?: return
                 val epoch = discoveryEpoch
                 discoveryInFlight = true
-                activePublisher.publishDiscovery(message) { success ->
+                activePublisher.publishDiscovery(message, { propertyStore.load()?.containsKey(next.key) ?: true }) { success ->
                     mainHandler.post {
                         if (stopped || epoch != discoveryEpoch || publisher !== activePublisher) return@post
                         discoveryInFlight = false
                         if (success) {
                             if (failedDiscoveryTopic == message.topic) failedDiscoveryTopic = null
-                            scheduleHomeAssistantReplay(5_000L)
+                            scheduleDiscoveredStateReplay(next.key, epoch, vin)
                         } else {
                             failedDiscoveryTopic = message.topic
                             Log.w(TAG, "Home Assistant discovery publish failed; check broker ACL; retry in 60s")
@@ -582,9 +658,12 @@ class GatewayService : Service(), MqttPublisher.Listener {
             }
         }
         synchronized(queueLock) { publishInFlight = next }
-        publisher?.publish(next.copy(topicPrefix = effectivePrefix)) ?: run {
+        val activePublisher = publisher
+        if (activePublisher == null) {
             synchronized(queueLock) { publishInFlight = null }
             scheduleRetry()
+        } else {
+            activePublisher.publish(next.copy(topicPrefix = effectivePrefix)) { propertyStore.load()?.containsKey(next.key) ?: true }
         }
     }
 
@@ -592,6 +671,22 @@ class GatewayService : Service(), MqttPublisher.Listener {
         if (stopped || !configStore.load().enabled) return
         mainHandler.removeCallbacks(retryRunnable)
         mainHandler.postDelayed(retryRunnable, retryBackoff.nextDelay())
+    }
+
+    private fun scheduleDiscoveredStateReplay(key: String, epoch: Long, vin: String) {
+        val replay = DiscoveryStateReplay(key, epoch, vin)
+        mainHandler.postDelayed({
+            val currentVin = vehicleState.snapshot()["car.basic.vin_code"]
+            if (!replay.mayConsume(currentEpoch = discoveryEpoch, currentVin = currentVin,
+                    discoveryEnabled = configStore.load().publishHomeAssistant,
+                    keyEnabled = propertyPolicy.isEnabled(key))) return@postDelayed
+            val cached = latestObservedByKey[key] ?: return@postDelayed
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (propertyPolicy.initializeCached(key, cached.rawValue, now)) {
+                enqueue(cached.copy(sequence = sequence.incrementAndGet(), cached = true))
+                pumpQueue()
+            }
+        }, 5_000L)
     }
 
     /** A newly discovered HA entity may subscribe after the first non-retained state. */
@@ -702,6 +797,8 @@ class GatewayService : Service(), MqttPublisher.Listener {
         mainHandler.removeCallbacks(retryRunnable)
         mainHandler.removeCallbacks(homeAssistantReplayRunnable)
         closeVehicleSource()
+        propertyListener?.close()
+        propertyListener = null
         publisher = null
         MqttPublisherProcessLease.lease.release(publisherOwner)
         super.onDestroy()

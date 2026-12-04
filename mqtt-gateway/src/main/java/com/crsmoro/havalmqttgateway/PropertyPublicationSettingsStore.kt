@@ -32,7 +32,7 @@ internal class PropertyPublicationSettingsStore(context: Context) {
         private const val PREFERENCES = "mqtt_property_publication"
         private const val KEY_SETTINGS = "property_intervals_ms"
         internal val allowedKeys: Set<String> by lazy {
-            (VehicleKeyCatalog.entries.filter { it.source == VehicleKeyCatalog.Source.OEM_PROPERTY }.map { it.key } + GpsLocationContract.KEY).toSet()
+            (IndependentVehicleState.keys + "haval.power.ice" + "haval.power.flow" + GpsLocationContract.KEY).toSet()
         }
     }
 }

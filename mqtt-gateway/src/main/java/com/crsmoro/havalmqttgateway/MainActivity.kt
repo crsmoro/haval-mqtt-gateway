@@ -94,7 +94,7 @@ class MainActivity : Activity() {
             setPadding(0, dp(3), 0, dp(10))
         })
         content.addView(TextView(this).apply {
-            text = "O VIN é incluído no tópico; o gateway aguarda um VIN válido antes de publicar."
+            text = "O VIN válido é incluído no tópico; o gateway aguarda sua identificação antes de publicar."
             textSize = 12f
             setPadding(0, dp(3), 0, dp(8))
         })
